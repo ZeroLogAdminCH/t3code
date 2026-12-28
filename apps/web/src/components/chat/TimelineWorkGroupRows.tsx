@@ -70,6 +70,7 @@ import {
 } from "./TimelineWorkEntryRow.logic";
 import { formatWorkingTimerNow } from "./TimelineWorkGroupRows.logic";
 import { useMcpServerIcon } from "./McpServerIconsContext";
+import { useAssistantMessageText, useReasoningText } from "../../state/entities";
 
 export const WorkGroupSection = memo(function WorkGroupSection({
   anchorKey,
@@ -512,15 +513,32 @@ export function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
     isCompacting,
     isPreparingWorktree,
     liveAnswerPreview,
+    liveAnswerPreviewTarget,
     providerStartingLabel,
     providerStarting,
   } = use(TimelineRowActivityCtx);
+  const liveAssistantText = useAssistantMessageText(
+    liveAnswerPreviewTarget?.kind === "assistant" ? ctx.threadRef : null,
+    liveAnswerPreviewTarget?.kind === "assistant" ? liveAnswerPreviewTarget.itemId : undefined,
+  );
+  const liveReasoningText = useReasoningText(
+    liveAnswerPreviewTarget?.kind === "reasoning" ? ctx.threadRef : null,
+    liveAnswerPreviewTarget?.kind === "reasoning" ? liveAnswerPreviewTarget.itemId : undefined,
+  );
+  const liveTargetText =
+    liveAnswerPreviewTarget?.kind === "assistant"
+      ? liveAssistantText
+      : liveAnswerPreviewTarget?.kind === "reasoning"
+        ? liveReasoningText
+        : null;
+  const liveTargetLine = liveTargetText ? liveThoughtLine(liveTargetText) : "";
   if (isPreparingWorktree || isCompacting) return <WorkLogRow label="" />;
   // A failed group keeps this disclosure while an approval waits, but nothing is thinking then.
   const live = ctx.pendingApprovals.size === 0;
   const label =
     (providerStartingLabel === null ? null : m(providerStartingLabel)) ??
     row.label ??
+    (liveTargetLine !== "" ? liveTargetLine : null) ??
     liveAnswerPreview ??
     gt`Thinking`;
   const activity = (
@@ -705,6 +723,21 @@ export function LiveWorkEntryTimelineRow({
   const threadLabel = threadReadLabel(label, row.entry, threadTarget, m);
 
   const item = row.entry.projectedItem?.item;
+  const thoughtItem = row.thought?.projectedItem?.item;
+  const thoughtStreaming =
+    row.thought !== undefined &&
+    !row.expanded &&
+    thoughtItem?.type === "reasoning" &&
+    thoughtItem.streaming;
+  const liveThoughtText = useReasoningText(
+    thoughtStreaming ? ctx.threadRef : null,
+    thoughtStreaming ? thoughtItem.id : undefined,
+  );
+  const entryStreaming = item?.type === "reasoning" && item.streaming;
+  const liveEntryText = useReasoningText(
+    entryStreaming ? ctx.threadRef : null,
+    entryStreaming ? item.id : undefined,
+  );
   const pendingApproval =
     item?.type === "approval_request" ? ctx.pendingApprovals.get(item.requestId) : undefined;
   if (pendingApproval) return <TimelinePendingApprovalRow approval={pendingApproval} />;
@@ -712,12 +745,12 @@ export function LiveWorkEntryTimelineRow({
   const failed = workEntryDisplayIndicatesToolFailure(row.entry);
   const thoughtLine =
     row.thought && !row.expanded
-      ? liveThoughtLine(row.thought.detail ?? "", sliceThoughtPreviewSource)
+      ? liveThoughtLine(liveThoughtText ?? row.thought.detail ?? "", sliceThoughtPreviewSource)
       : "";
   const thoughtIsStatus = thoughtLine !== "" && row.entry === row.thought;
   const thoughtPreview =
     !thoughtIsStatus && row.entry.itemType === "reasoning"
-      ? sliceThoughtPreviewSource(row.entry.detail ?? label)
+      ? sliceThoughtPreviewSource(liveEntryText ?? row.entry.detail ?? label)
       : null;
 
   return (

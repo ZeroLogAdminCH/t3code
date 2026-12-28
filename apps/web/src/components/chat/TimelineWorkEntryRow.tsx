@@ -291,9 +291,11 @@ function ReasoningTraceEntry({
   );
   const fetchedItem = detail.data?.item;
   const fetchedReasoning = fetchedItem?.type === "reasoning" ? fetchedItem : null;
+  const itemStreaming =
+    projected?.item.type === "reasoning" ? projected.item.streaming : isStreaming;
   const liveReasoningText = useReasoningText(
-    isStreaming ? ctx.threadRef : null,
-    isStreaming ? projected?.item.id : undefined,
+    itemStreaming ? ctx.threadRef : null,
+    itemStreaming ? projected?.item.id : undefined,
   );
   const text =
     fetchedReasoning !== null ? fetchedReasoning.text : (liveReasoningText ?? entry.detail ?? "");
@@ -309,7 +311,7 @@ function ReasoningTraceEntry({
           cwd={ctx.markdownCwd}
           threadRef={ctx.threadRef ?? undefined}
           skills={ctx.skills}
-          isStreaming={isStreaming}
+          isStreaming={isStreaming || itemStreaming}
           streamingId={entry.id}
           headingLevelOffset={MESSAGE_HEADING_LEVEL}
           onUseArtifactTemplate={ctx.onUseArtifactTemplate}
@@ -455,10 +457,15 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     syncLayout();
   };
   const isReasoning = workEntry.itemType === "reasoning";
-  const isStreamingReasoning = isReasoning && workEntry.toolLifecycleStatus === "inProgress";
+  const projectedReasoning =
+    workEntry.projectedItem?.item.type === "reasoning" ? workEntry.projectedItem.item : undefined;
+  const isStreamingReasoning =
+    projectedReasoning !== undefined
+      ? projectedReasoning.streaming
+      : isReasoning && workEntry.toolLifecycleStatus === "inProgress";
   const liveReasoningText = useReasoningText(
     isStreamingReasoning ? ctx.threadRef : null,
-    isStreamingReasoning ? workEntry.projectedItem?.item.id : undefined,
+    isStreamingReasoning ? projectedReasoning?.id : undefined,
   );
   const reasoningDetail = liveReasoningText ?? workEntry.detail;
   const questionHeading = workEntry.questionAnswer

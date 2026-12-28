@@ -1,11 +1,21 @@
 import { OrchestrationV2ThreadShellJson } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as SchemaIssue from "effect/SchemaIssue";
 
 import { yieldToHostTimer } from "./hostYield.ts";
 import { StoredOrchestrationShellSnapshot } from "./orchestrationCache.ts";
 
 const ROWS_PER_CHUNK = 32;
+
+const encodeJsonString = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+
+const toJsonSchemaError = (cause: unknown) =>
+  new Schema.SchemaError(
+    new SchemaIssue.InvalidValue({
+      message: cause instanceof Error ? cause.message : String(cause),
+    }),
+  );
 
 const encodeThreadChunk = Schema.encodeEffect(Schema.Array(OrchestrationV2ThreadShellJson));
 const EncodedRows = Schema.Array(Schema.Unknown);
@@ -74,9 +84,10 @@ export function makeStoredShellSnapshotEncoder(
       Effect.fnUntraced(function* (misses: ReadonlyArray<OrchestrationV2ThreadShellJson>) {
         yield* yieldBetweenChunks;
         const chunk = yield* encodeThreadChunk(misses);
-        chunk.forEach((row, index) => {
-          encodedRowsJson.set(misses[index]!, JSON.stringify(row));
-        });
+        for (let index = 0; index < chunk.length; index += 1) {
+          const json = yield* encodeJsonString(chunk[index]);
+          encodedRowsJson.set(misses[index]!, json);
+        }
       });
     const encodeRows =
       /* Cache encoding runs for shell update batches; avoid tracing each batch. */
@@ -102,10 +113,10 @@ export function makeStoredShellSnapshotEncoder(
       ...stored,
       snapshot: { ...snapshot, threads: [], archivedThreads: [] },
     })) as Record<string, unknown>;
-    return serializeEnvelopeWithPreEncodedThreads(
-      encodedEnvelope,
-      threadsJson,
-      archivedThreadsJson,
-    );
+    return yield* Effect.try({
+      try: () =>
+        serializeEnvelopeWithPreEncodedThreads(encodedEnvelope, threadsJson, archivedThreadsJson),
+      catch: toJsonSchemaError,
+    });
   });
 }

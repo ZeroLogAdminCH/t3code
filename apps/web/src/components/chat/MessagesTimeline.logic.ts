@@ -1881,6 +1881,34 @@ export function liveAnswerPreview(entries: ReadonlyArray<TimelineEntry>): string
   return null;
 }
 
+export interface LiveAnswerPreviewTarget {
+  readonly kind: "assistant" | "reasoning";
+  readonly itemId: string;
+}
+
+/** Identifies the latest streaming assistant or reasoning item for Zen-mode live preview subscriptions. */
+export function liveAnswerPreviewTarget(
+  entries: ReadonlyArray<TimelineEntry>,
+): LiveAnswerPreviewTarget | null {
+  const boundary = lastResponseBoundaryIndex(entries);
+  for (let index = entries.length - 1; index > boundary; index -= 1) {
+    const entry = entries[index]!;
+    if (entry.kind === "message" && entry.message.role === "assistant") {
+      if (entry.message.streaming) {
+        return { kind: "assistant", itemId: entry.message.id };
+      }
+      if (entry.message.text && liveThoughtLine(entry.message.text) !== "") return null;
+    } else if (entry.kind === "work" && entry.entry.itemType === "reasoning") {
+      const projected = entry.entry.projectedItem?.item;
+      if (projected?.type === "reasoning" && projected.streaming) {
+        return { kind: "reasoning", itemId: projected.id };
+      }
+      if (entry.entry.detail && liveThoughtLine(entry.entry.detail) !== "") return null;
+    }
+  }
+  return null;
+}
+
 /** Reads entries before tool visibility filters them, so hidden newer parent work still counts. */
 function runningSubagentsAtRunTail(entries: ReadonlyArray<TimelineEntry>, runId: RunId): number {
   const items: Array<OrchestrationV2ProjectedTurnItem["item"]> = [];

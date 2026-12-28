@@ -455,4 +455,56 @@ describe("createRunningThreadKeepAliveAtom", () => {
       "local:t-11",
     ]);
   });
+
+  it("never exceeds the keep-alive cap on sequential arrivals or timestamp rotation while still draining stopped threads", () => {
+    const h = makeHarness();
+    const makeRunning = (idx: number, minute: number): OrchestrationV2ThreadShell => ({
+      ...fullShell(`seq-${String(idx).padStart(2, "0")}`, "running"),
+      updatedAt: DateTime.add(NOW, { minutes: minute }),
+    });
+    const list: Array<OrchestrationV2ThreadShell> = [];
+    for (let idx = 0; idx < 12; idx++) {
+      const shell = makeRunning(idx, idx);
+      list.push(shell);
+      h.registry.set(h.stateAtom(LOCAL, shell.id), detail(shell.id, "running"));
+      h.registry.set(h.threads(LOCAL), [...list]);
+      expect(h.openStreams().length).toBeLessThanOrEqual(8);
+    }
+    expect(h.openStreams()).toEqual([
+      "local:seq-04",
+      "local:seq-05",
+      "local:seq-06",
+      "local:seq-07",
+      "local:seq-08",
+      "local:seq-09",
+      "local:seq-10",
+      "local:seq-11",
+    ]);
+
+    // Timestamp rotation promotes seq-00 back in and immediately evicts seq-04 (cap stays 8).
+    const rotated = list.map((shell) =>
+      shell.id === "seq-00" ? { ...shell, updatedAt: DateTime.add(NOW, { minutes: 50 }) } : shell,
+    );
+    h.registry.set(h.threads(LOCAL), rotated);
+    expect(h.openStreams()).toEqual([
+      "local:seq-00",
+      "local:seq-05",
+      "local:seq-06",
+      "local:seq-07",
+      "local:seq-08",
+      "local:seq-09",
+      "local:seq-10",
+      "local:seq-11",
+    ]);
+
+    // A genuinely stopped thread drains until its detail stream also reports settled.
+    const stopped = rotated.map((shell) =>
+      shell.id === "seq-00" ? { ...shell, status: "idle" as const } : shell,
+    );
+    h.registry.set(h.threads(LOCAL), stopped);
+    expect(h.openStreams()).toContain("local:seq-00");
+    h.registry.set(h.stateAtom(LOCAL, "seq-00"), detail("seq-00", "idle"));
+    expect(h.openStreams()).not.toContain("local:seq-00");
+    expect(h.openStreams().length).toBe(8);
+  });
 });

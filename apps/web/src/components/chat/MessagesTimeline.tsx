@@ -123,6 +123,7 @@ import {
   timelineTurnFoldRunIdsByEntryId,
   timelineRowHistoryEndOrdinal,
   liveAnswerPreview,
+  liveAnswerPreviewTarget,
   type MessagesTimelineRow,
   type TimelineLatestRun,
   timelineEntryRunId,
@@ -1604,6 +1605,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
     latestRunId: latestRun?.runId ?? null,
     liveAnswerPreview:
       isWorking && toolCallVisibility === "zen" ? liveAnswerPreview(timelineEntries) : null,
+    liveAnswerPreviewTarget:
+      isWorking && toolCallVisibility === "zen" ? liveAnswerPreviewTarget(timelineEntries) : null,
   };
   // Mounted in both the empty and filled timeline so a thread's first turn
   // starts from a baseline instead of a fresh, silent region.

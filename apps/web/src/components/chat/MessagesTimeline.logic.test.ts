@@ -34,6 +34,7 @@ import {
   computeStableMessagesTimelineRows,
   deriveMessagesTimelineRows,
   liveAnswerPreview,
+  liveAnswerPreviewTarget,
   deriveMessagesTimelineRowsWithState,
   type MessagesTimelineRow,
   workEntryDisplayLabel,
@@ -1672,6 +1673,34 @@ describe("v2 run and attempt history", () => {
       "live-activity-row",
     ]);
     expect(liveAnswerPreview([user, step, passed])).toBe("step");
+    const streamingThought: TimelineEntry = {
+      id: "thought-live",
+      kind: "work",
+      createdAt: at(25),
+      entry: {
+        id: "thought-live",
+        createdAt: at(25),
+        label: "Thinking",
+        detail: "Checking",
+        tone: "thinking",
+        itemType: "reasoning",
+        projectedItem: {
+          sourceThreadId: ThreadId.make("t-zen"),
+          sourceItemId: "item-thought-live",
+          item: {
+            id: "item-thought-live",
+            type: "reasoning",
+            text: "Checking",
+            streaming: true,
+          },
+        } as never,
+      },
+    };
+    expect(liveAnswerPreviewTarget([user, streamingThought])).toEqual({
+      kind: "reasoning",
+      itemId: "item-thought-live",
+    });
+    expect(liveAnswerPreviewTarget([user, step, passed])).toBeNull();
     expect(rows(turn, "zen", ended)).toEqual(["user", "final"]);
     const followUp = message("follow-up", "user", 30);
     expect(rows([...turn, followUp], "zen", ended)).toEqual([
