@@ -483,11 +483,14 @@ const readPluginManifest = Effect.fnUntraced(function* (pluginPath: string) {
           Effect.flatMap(Schema.decodeUnknownEffect(PluginManifest)),
           Effect.orElseSucceed(() => undefined),
         );
-  pluginManifestCache.delete(manifestPath);
-  pluginManifestCache.set(manifestPath, { token, manifest });
-  if (pluginManifestCache.size > PLUGIN_MANIFEST_CACHE_CAPACITY) {
-    const oldest = pluginManifestCache.keys().next().value;
-    if (oldest !== undefined) pluginManifestCache.delete(oldest);
+  // Only cache absent manifests or successful reads; never pin transient read/decode failures.
+  if (token === "-" || manifest !== undefined) {
+    pluginManifestCache.delete(manifestPath);
+    pluginManifestCache.set(manifestPath, { token, manifest });
+    if (pluginManifestCache.size > PLUGIN_MANIFEST_CACHE_CAPACITY) {
+      const oldest = pluginManifestCache.keys().next().value;
+      if (oldest !== undefined) pluginManifestCache.delete(oldest);
+    }
   }
   return manifest;
 });

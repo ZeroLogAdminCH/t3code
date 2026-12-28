@@ -2362,4 +2362,82 @@ describe("EventSinkV2 commit ordering and interruption consistency", () => {
         }).pipe(Effect.provide(Layer.mergeAll(layerEventSink, layerStores, layerEffectOutbox)));
       }).pipe(Effect.provide(layerDatabase)),
   );
+
+  it.effect(
+    "preserves FIFO order across split progress groups and keeps newer node timestamps ahead of earlier deferred touches",
+    () =>
+      Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const store = yield* EventStore.EventStoreV2;
+        const t0 = DateTime.makeUnsafe("2026-12-28T12:00:00.000Z");
+        const t1 = DateTime.add(t0, { seconds: 10 });
+        const t2 = DateTime.add(t0, { seconds: 20 });
+        const thread = makeThread(ThreadId.make("thread:progress-fifo"), t0);
+        yield* sink.write({
+          events: [threadCreatedEvent("event:progress-fifo:create", thread)],
+        });
+        const highWater = yield* sink.latestSequence();
+
+        // 1) A small progress write followed immediately by an oversized (>512 KiB) progress write
+        //    splits into two groups and must still commit strictly in arrival order [older, newer].
+        const smallMsg = messageUpdatedEvent(
+          "event:progress-fifo:older",
+          makeMessage(thread.id, MessageId.make("msg:fifo"), t1, {
+            text: "older",
+            streaming: true,
+          }),
+          t1,
+        );
+        const hugeMsg = messageUpdatedEvent(
+          "event:progress-fifo:newer",
+          makeMessage(thread.id, MessageId.make("msg:fifo"), t2, {
+            text: `newer:${"x".repeat(520 * 1024)}`,
+            streaming: false,
+          }),
+          t2,
+        );
+        const [f1, f2] = yield* Effect.all(
+          [
+            sink.write({ events: [smallMsg] }).pipe(Effect.forkScoped({ startImmediately: true })),
+            sink.write({ events: [hugeMsg] }).pipe(Effect.forkScoped({ startImmediately: true })),
+          ],
+          { concurrency: "unbounded" },
+        );
+        yield* Fiber.join(f1);
+        yield* Fiber.join(f2);
+        const storedFifo = yield* store.read({ afterSequence: highWater }).pipe(Stream.runCollect);
+        assert.deepEqual(
+          storedFifo.map((stored) => stored.event.id),
+          ["event:progress-fifo:older", "event:progress-fifo:newer"],
+        );
+        const { messages } = yield* projections.getThreadRecords(thread.id, ["messages"]);
+        assert.isTrue(messages[0]?.text.startsWith("newer:"));
+
+        // 2) Within one progress group, an earlier message touch (t1) must not overwrite a newer
+        //    node.updated timestamp (t3) for the same thread.
+        const t3 = DateTime.add(t0, { seconds: 30 });
+        const msgTouch = messageUpdatedEvent(
+          "event:progress-touch:msg",
+          makeMessage(thread.id, MessageId.make("msg:touch"), t1, { text: "t1" }),
+          t1,
+        );
+        const nodeTouch = nodeUpdatedEvent(
+          "event:progress-touch:node",
+          makeNode(thread.id, NodeId.make("node:touch"), t3),
+          t3,
+        );
+        const [ft1, ft2] = yield* Effect.all(
+          [
+            sink.write({ events: [msgTouch] }).pipe(Effect.forkScoped({ startImmediately: true })),
+            sink.write({ events: [nodeTouch] }).pipe(Effect.forkScoped({ startImmediately: true })),
+          ],
+          { concurrency: "unbounded" },
+        );
+        yield* Fiber.join(ft1);
+        yield* Fiber.join(ft2);
+        const updatedThread = yield* projections.getThread(thread.id);
+        assert.equal(DateTime.toEpochMillis(updatedThread.updatedAt), DateTime.toEpochMillis(t3));
+      }).pipe(Effect.scoped, Effect.provide(Layer.fresh(layerTest))),
+  );
 });

@@ -815,8 +815,11 @@ const layerBase: Layer.Layer<
     type ProgressResult = OrchestrationV2StoredEvent | undefined | SqlError.SqlError;
     interface ProgressGroup {
       readonly writes: ProgressWrite[];
+      readonly threadIds: Set<ThreadId>;
       length: number;
       readonly ready: Deferred.Deferred<void>;
+      readonly predecessor: Deferred.Deferred<void> | undefined;
+      readonly settled: Deferred.Deferred<void>;
       readonly done: Deferred.Deferred<ReadonlyArray<ProgressResult>, SqlError.SqlError>;
     }
     const PROGRESS_LINGER_MS = 35;
@@ -824,6 +827,34 @@ const layerBase: Layer.Layer<
     const PROGRESS_MAX_BYTES = 512 * 1024;
     const LIVE_CLOCK_EPOCH_THRESHOLD_MS = 1_000_000_000_000;
     let waiting: ProgressGroup | undefined;
+    let progressChain: Deferred.Deferred<void> | undefined;
+    const activeProgressGroups = new Set<ProgressGroup>();
+
+    // Flush and wait for every queued/in-flight progress group touching any of `threadIds`.
+    const flushPendingProgress = Effect.fnUntraced(function* (threadIds?: ReadonlyArray<ThreadId>) {
+      if (activeProgressGroups.size === 0) return;
+      const targets: Array<ProgressGroup> = [];
+      let matched = false;
+      for (const group of activeProgressGroups) {
+        if (
+          threadIds === undefined ||
+          threadIds.some((threadId) => group.threadIds.has(threadId))
+        ) {
+          matched = true;
+          targets.push(group);
+        }
+      }
+      if (!matched) return;
+      const lastTarget = targets.at(-1)!;
+      for (const group of activeProgressGroups) {
+        Deferred.doneUnsafe(group.ready, Exit.void);
+        if (group === lastTarget) break;
+      }
+      for (const group of targets) {
+        yield* Deferred.await(group.done).pipe(Effect.ignore);
+      }
+    });
+
     const commitProgress = (group: ProgressGroup) =>
       publishInOrder(
         (takeLane) =>
@@ -836,6 +867,17 @@ const layerBase: Layer.Layer<
                 const rows: number[] = [];
                 const threadTouches = new Map<ThreadId, string>();
                 for (const write of writes) {
+                  // Flush an earlier deferred thread touch before a node.updated inline touch so
+                  // the older timestamp cannot overwrite a newer changed node's timestamp.
+                  if (write.event.type === "node.updated") {
+                    const pendingTouch = threadTouches.get(write.event.threadId);
+                    if (pendingTouch !== undefined) {
+                      statements.push(
+                        ProjectionStore.touchThread(sql, write.event.threadId, pendingTouch),
+                      );
+                      threadTouches.delete(write.event.threadId);
+                    }
+                  }
                   statements.push(...write.prefix);
                   rows.push(statements.length);
                   statements.push(write.insert);
@@ -889,7 +931,8 @@ const layerBase: Layer.Layer<
         },
       );
 
-    // Coalesce concurrent progress writes across active threads into one atomic SQLite batch.
+    // Coalesce concurrent progress writes across active threads into one atomic SQLite batch
+    // while strictly preserving FIFO commit order across consecutive groups.
     const writeProgress = Effect.fnUntraced(function* (write: ProgressWrite) {
       let group = waiting;
       if (
@@ -897,33 +940,59 @@ const layerBase: Layer.Layer<
         group.writes.length >= PROGRESS_MAX_WRITES ||
         group.length + write.payloadLength > PROGRESS_MAX_BYTES
       ) {
+        if (group !== undefined) {
+          Deferred.doneUnsafe(group.ready, Exit.void);
+        }
+        const predecessor = progressChain;
+        const settled = Deferred.makeUnsafe<void>();
+        progressChain = settled;
         group = {
           writes: [],
+          threadIds: new Set(),
           length: 0,
           ready: Deferred.makeUnsafe(),
+          predecessor,
+          settled,
           done: Deferred.makeUnsafe(),
         };
         waiting = group;
+        activeProgressGroups.add(group);
       }
       const index = group.writes.push(write) - 1;
+      group.threadIds.add(write.event.threadId);
       group.length += write.payloadLength;
       if (group.writes.length >= PROGRESS_MAX_WRITES || group.length >= PROGRESS_MAX_BYTES) {
         Deferred.doneUnsafe(group.ready, Exit.void);
       }
       if (index === 0) {
-        const now = yield* Clock.currentTimeMillis;
-        if (
-          now >= LIVE_CLOCK_EPOCH_THRESHOLD_MS &&
-          group.writes.length < PROGRESS_MAX_WRITES &&
-          group.length < PROGRESS_MAX_BYTES
-        ) {
-          yield* Deferred.await(group.ready).pipe(
-            Effect.timeoutOption(Duration.millis(PROGRESS_LINGER_MS)),
-          );
-        }
-        const exit = yield* Effect.exit(commitProgress(group));
-        if (waiting === group) waiting = undefined;
-        Deferred.doneUnsafe(group.done, exit);
+        const currentGroup = group;
+        yield* Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          if (
+            now >= LIVE_CLOCK_EPOCH_THRESHOLD_MS &&
+            currentGroup.writes.length < PROGRESS_MAX_WRITES &&
+            currentGroup.length < PROGRESS_MAX_BYTES
+          ) {
+            yield* Deferred.await(currentGroup.ready).pipe(
+              Effect.timeoutOption(Duration.millis(PROGRESS_LINGER_MS)),
+            );
+          }
+          if (currentGroup.predecessor !== undefined) {
+            yield* Deferred.await(currentGroup.predecessor);
+          }
+          const exit = yield* Effect.exit(commitProgress(currentGroup));
+          if (waiting === currentGroup) waiting = undefined;
+          Deferred.doneUnsafe(currentGroup.done, exit);
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (waiting === currentGroup) waiting = undefined;
+              activeProgressGroups.delete(currentGroup);
+              if (progressChain === currentGroup.settled) progressChain = undefined;
+              Deferred.doneUnsafe(currentGroup.settled, Exit.void);
+            }),
+          ),
+        );
       }
       const result = (yield* Deferred.await(group.done))[index];
       if (SqlError.isSqlError(result)) return yield* result;
@@ -1823,10 +1892,14 @@ const layerBase: Layer.Layer<
           ? Effect.flatMap(Effect.serviceOption(sql.transactionService), (existing) =>
               Option.isSome(existing)
                 ? commitThenPublishNow(transaction, publish)
-                : coordinator.barrier(
-                    commitThenPublishNow(transaction, publish),
-                    threadIds,
-                    priority,
+                : flushPendingProgress(threadIds).pipe(
+                    Effect.andThen(
+                      coordinator.barrier(
+                        commitThenPublishNow(transaction, publish),
+                        threadIds,
+                        priority,
+                      ),
+                    ),
                   ),
             )
           : transaction.pipe(

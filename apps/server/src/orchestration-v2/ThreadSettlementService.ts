@@ -854,9 +854,21 @@ export const make = Effect.gen(function* () {
       Effect.catchCauseIf(
         (cause) => !Cause.hasInterruptsOnly(cause),
         (cause) =>
-          Effect.logWarning("automatic thread settlement sweep failed", {
-            cause: Cause.pretty(cause),
-          }),
+          Effect.sync(() => {
+            if (threadId !== undefined) {
+              settledNoBackgroundWork.delete(threadId);
+              settledInactiveSession.delete(threadId);
+            } else {
+              settledNoBackgroundWork.clear();
+              settledInactiveSession.clear();
+            }
+          }).pipe(
+            Effect.andThen(
+              Effect.logWarning("automatic thread settlement sweep failed", {
+                cause: Cause.pretty(cause),
+              }),
+            ),
+          ),
       ),
     );
   let fullSweepPending = false;
@@ -1182,7 +1194,9 @@ export const make = Effect.gen(function* () {
           settledNoBackgroundWork.delete(event.threadId);
           return Effect.void;
         }
-        if (settledNoBackgroundWork.has(event.threadId)) return Effect.void;
+        if (!threadSweepStates.has(event.threadId) && settledNoBackgroundWork.has(event.threadId)) {
+          return Effect.void;
+        }
         rememberBounded(settledNoBackgroundWork, event.threadId);
         return enqueueThread(event.threadId);
       }
@@ -1206,7 +1220,9 @@ export const make = Effect.gen(function* () {
           settledInactiveSession.delete(event.threadId);
           return Effect.void;
         }
-        if (settledInactiveSession.has(event.threadId)) return Effect.void;
+        if (!threadSweepStates.has(event.threadId) && settledInactiveSession.has(event.threadId)) {
+          return Effect.void;
+        }
         rememberBounded(settledInactiveSession, event.threadId);
         return enqueueThread(event.threadId);
       }

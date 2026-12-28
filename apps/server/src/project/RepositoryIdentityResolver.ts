@@ -585,7 +585,7 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
     function* (cwd, options) {
       if (options?.refresh) {
         const existingKey = Option.getOrUndefined(yield* Cache.getOption(repositoryRootCache, cwd));
-        if (existingKey !== undefined && existingKey !== null) {
+        if (existingKey !== undefined && existingKey !== null && cwd === existingKey.rootPath) {
           const existingIdentity = Option.getOrUndefined(
             yield* Cache.getOption(repositoryIdentityCache, existingKey),
           );

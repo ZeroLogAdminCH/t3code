@@ -1889,8 +1889,14 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
     const projectService = yield* ProjectService.ProjectService;
     const projectEnrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
     let subagentThreadIds = new Set<string>();
-    const filterSubagentTranscript = (stored: ApplicationStoredEvent) =>
-      shouldPublishShellApplicationEvent(stored, subagentThreadIds);
+    const sharedShellCache = getSharedShellCache(threadManagement);
+    const filterSubagentTranscript = (stored: ApplicationStoredEvent) => {
+      const keep = shouldPublishShellApplicationEvent(stored, subagentThreadIds);
+      if (!keep && "event" in stored) {
+        sharedShellCache.delete(stored.event.threadId);
+      }
+      return keep;
+    };
 
     const enrichmentChanges = yield* projectEnrichment.subscribeChanges;
     const loadProjectMetadataSnapshot = Effect.fn("ws.orchestrationV2.loadProjectMetadataSnapshot")(
@@ -1962,9 +1968,8 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
 
     const projectShellItems = Effect.fn("ws.orchestrationV2.projectShellItems", {
       attributes: routineSpan,
-    })(function* (events: ReadonlyArray<ShellApplicationEvent>) {
+    })(function* (events: ReadonlyArray<ShellApplicationEvent>, allowSharedCache = true) {
       const coalesced = coalesceShellApplicationEvents(events);
-      const sharedCache = getSharedShellCache(threadManagement);
       const cachedResults = new Map<
         Extract<ShellApplicationEvent, { event: unknown }>["event"],
         OrchestrationV2ThreadShell | null
@@ -1972,15 +1977,17 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       const missing: Array<Extract<ShellApplicationEvent, { event: unknown }>> = [];
       for (const stored of coalesced) {
         if (!("event" in stored) || shellReads.has(stored.event)) continue;
-        const cached = sharedCache.get(stored.event.threadId);
-        if (cached !== undefined && cached.snapshotSequence >= stored.sequence) {
-          cachedResults.set(stored.event, cached.shell);
-          continue;
+        if (allowSharedCache) {
+          const cached = sharedShellCache.get(stored.event.threadId);
+          if (cached !== undefined && cached.snapshotSequence >= stored.sequence) {
+            cachedResults.set(stored.event, cached.shell);
+            continue;
+          }
         }
         missing.push(stored);
       }
       // Share work across concurrent subscribers using both event-keyed in-flight deduplication
-      // and a sequence-validated shell snapshot cache.
+      // and a sequence-validated shell snapshot cache (live events only).
       if (missing.length > 0) {
         const threadIds = missing.map(({ event }) => event.threadId);
         const readBatch = yield* Effect.cached(
@@ -1994,7 +2001,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
                   );
                   for (const threadId of threadIds) {
                     rememberSharedShell(
-                      sharedCache,
+                      sharedShellCache,
                       threadId,
                       batch.snapshotSequence,
                       byId.get(threadId) ?? null,
@@ -2018,7 +2025,12 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
                       .pipe(
                         Effect.tap((shell) =>
                           Effect.sync(() =>
-                            rememberSharedShell(sharedCache, key.threadId, stored.sequence, shell),
+                            rememberSharedShell(
+                              sharedShellCache,
+                              key.threadId,
+                              stored.sequence,
+                              shell,
+                            ),
                           ),
                         ),
                       )
@@ -2045,10 +2057,13 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       );
     });
 
-    const toShellStream = <E, R>(stream: Stream.Stream<ShellApplicationEvent, E, R>) =>
+    const toShellStream = <E, R>(
+      stream: Stream.Stream<ShellApplicationEvent, E, R>,
+      allowSharedCache = true,
+    ) =>
       stream.pipe(
         Stream.groupedWithin(SHELL_EVENT_BATCH_SIZE, Duration.millis(150)),
-        Stream.mapEffect((events) => projectShellItems(Array.from(events))),
+        Stream.mapEffect((events) => projectShellItems(Array.from(events), allowSharedCache)),
         Stream.flatMap(Stream.fromIterable),
       );
 
@@ -2137,7 +2152,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       if (!replayed?.length) return Stream.concat(marker, live);
 
       // Batch only the finite replay and its marker. Waiting for a live event would stall sync.
-      const initial = Stream.concat(toShellStream(Stream.fromIterable(replayed)), marker);
+      const initial = Stream.concat(toShellStream(Stream.fromIterable(replayed), false), marker);
       return Stream.concat(
         input.requestCompletionMarker === true && replayed.length <= SHELL_EVENT_BATCH_SIZE
           ? Stream.rechunk(initial, SHELL_EVENT_BATCH_SIZE + 1)

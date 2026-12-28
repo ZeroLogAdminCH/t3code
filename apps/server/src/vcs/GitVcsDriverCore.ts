@@ -3516,6 +3516,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const cacheKey = commonDir ?? normalizeRepositoryPathsCacheKey(cwd);
       yield* Cache.invalidate(defaultBranchCache, cacheKey);
       yield* Cache.invalidate(primaryRemoteExistsCache, cacheKey);
+      if (commonDir !== null) {
+        baseBranchConfigCache.delete(commonDir);
+        const prefix = `${commonDir}\0`;
+        for (const stampKey of baseBranchStampCache.keys()) {
+          if (stampKey.startsWith(prefix)) baseBranchStampCache.delete(stampKey);
+        }
+      }
     },
   );
 
@@ -4333,6 +4340,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const baseBranchStampCache = new Map<
     string,
     {
+      readonly envFingerprint: string;
       readonly configStdout: string;
       readonly packedToken: string;
       readonly reftableToken: string;
@@ -4351,15 +4359,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   })(function* (cwd: string, gitCommonDir: string) {
     const nowMs = yield* Clock.currentTimeMillis;
     const isLiveClock = nowMs >= 1_000_000_000_000;
-    const cachedStampEarly = baseBranchStampCache.get(gitCommonDir);
-    if (
-      hostPlatform !== "win32" &&
-      isLiveClock &&
-      cachedStampEarly !== undefined &&
-      nowMs - cachedStampEarly.verifiedAtMs < BASE_BRANCH_STAMP_VERIFY_GRACE_MS
-    ) {
-      return cachedStampEarly.stamp;
-    }
     const hostEnv = yield* HostProcess.Environment;
     const envFingerprint = [
       hostEnv.GIT_CONFIG_GLOBAL ?? "",
@@ -4370,6 +4369,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       hostEnv.HOME ?? "",
       hostEnv.XDG_CONFIG_HOME ?? "",
     ].join("\0");
+    // Scope the short stamp grace per checkout and config environment so linked worktrees with
+    // distinct config.worktree overrides never share an unverified shortcut.
+    const stampCacheKey = `${gitCommonDir}\0${cwd}`;
+    const cachedStampEarly = baseBranchStampCache.get(stampCacheKey);
+    if (
+      hostPlatform !== "win32" &&
+      isLiveClock &&
+      cachedStampEarly !== undefined &&
+      cachedStampEarly.envFingerprint === envFingerprint &&
+      nowMs - cachedStampEarly.verifiedAtMs < BASE_BRANCH_STAMP_VERIFY_GRACE_MS
+    ) {
+      return cachedStampEarly.stamp;
+    }
     // Avoid Effect PlatformError.SystemError allocations on routine ENOENT probes.
     const statInfo = (target: string) =>
       Effect.promise(() =>
@@ -4455,10 +4467,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       { concurrency: "unbounded" },
     );
 
-    const cachedStamp = baseBranchStampCache.get(gitCommonDir);
+    const cachedStamp = baseBranchStampCache.get(stampCacheKey);
     if (
       hostPlatform !== "win32" &&
       cachedStamp !== undefined &&
+      cachedStamp.envFingerprint === envFingerprint &&
       cachedStamp.configStdout === configStdout &&
       cachedStamp.packedToken === packedToken &&
       cachedStamp.reftableToken === reftableToken
@@ -4587,7 +4600,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       dirTokens.every((d) => d.stable) &&
       remoteHeadInfo.every(([info]) => info.stable)
     ) {
-      baseBranchStampCache.set(gitCommonDir, {
+      baseBranchStampCache.set(stampCacheKey, {
+        envFingerprint,
         configStdout,
         packedToken,
         reftableToken,
@@ -10594,7 +10608,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       input.cwd,
       ["config", input.key, input.value],
       { writesSharedConfig: true },
-    ).pipe(retryWhileConfigLocked);
+    ).pipe(
+      retryWhileConfigLocked,
+      Effect.ensuring(invalidateStatusStaticCaches(input.cwd).pipe(Effect.ignore)),
+    );
   });
 
   // Git refuses, or resolves to nothing, a name that a branch and a tag share.
@@ -13242,6 +13259,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     execute,
     status,
     readCurrentBranch: Effect.fnUntraced(function* (cwd) {
+      const repository = yield* resolveRepositoryPaths(cwd).pipe(Effect.orElseSucceed(() => null));
+      if (repository !== null) {
+        return yield* readLiveCurrentBranch("GitVcsDriver.readCurrentBranch", cwd, repository);
+      }
       return yield* readCurrentBranch("GitVcsDriver.readCurrentBranch", cwd);
     }),
     statusDetails,

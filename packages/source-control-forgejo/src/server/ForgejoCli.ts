@@ -369,7 +369,10 @@ export const make = Effect.gen(function* () {
         ),
       );
 
-  const readKeys = Effect.fn("ForgejoCli.readKeys")(function* (cwd: string) {
+  const readKeys = Effect.fn("ForgejoCli.readKeys")(function* (
+    cwd: string,
+    options?: { readonly bypassCache?: boolean },
+  ) {
     for (const path of forgejoKeysPaths({
       platform: yield* HostProcess.Platform,
       home: yield* HostProcess.HomeDirectory,
@@ -399,7 +402,7 @@ export const make = Effect.gen(function* () {
         ),
         Effect.orElseSucceed(() => ""),
       );
-      if (statToken.length > 0) {
+      if (options?.bypassCache !== true && statToken.length > 0) {
         const cached = keysCache.get(path);
         if (cached !== undefined && cached.token === statToken) {
           return cached.value;
@@ -685,8 +688,9 @@ export const make = Effect.gen(function* () {
       cwd: yield* HostProcess.HomeDirectory,
       args: ["--host", login.url, "whoami"],
     });
-    // fj owns OAuth renewal. Re-read the file after it has refreshed an expired token.
-    const refreshed = (yield* readKeys(cwd)).hosts[login.name]?.token;
+    // fj owns OAuth renewal. Force an uncached re-read after renewal in case size and mtime match.
+    keysCache.clear();
+    const refreshed = (yield* readKeys(cwd, { bypassCache: true })).hosts[login.name]?.token;
     if (!refreshed)
       return yield* new ForgejoCliError({
         command: "fj",

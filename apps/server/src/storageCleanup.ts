@@ -587,8 +587,8 @@ const make = Effect.gen(function* () {
       const inspect = Effect.fnUntraced(function* (target: string) {
         const empty = { target, bytes: 0, names: [], children: [], directoriesOnly: false };
         const inStore = skipped !== null && (target === skipped || inside(skipped, target));
-        // pnpm's content-addressed virtual store holds only package links, never user repositories.
-        if (inStore) return empty;
+        // pnpm's content-addressed virtual store holds only package links when not checking for nested repos.
+        if (inStore && !inspectRepositories) return empty;
         const stat = yield* fs.lstat(target);
         if (stat.type === "SymbolicLink") return empty;
         if (stat.type === "Directory") {
