@@ -13,19 +13,94 @@ const SPIKE_COOLDOWN_SAMPLES = 60;
 const RECENT_SPANS = 32;
 const REPORTED_SPANS = 8;
 
-const readHeapUsed = () => NodeV8.getHeapStatistics().used_heap_size;
+const readHeapUsedUncached = () => NodeV8.getHeapStatistics().used_heap_size;
+
+// Cache NodeV8.getHeapStatistics() briefly on the hot span path (~40 calls/s max vs 40k/s)
+// while keeping injected test probes uncached and deterministic.
+const HEAP_CACHE_TTL_MS = 25;
+let cachedHeapUsed = 0;
+let cachedHeapAtMs = Number.NEGATIVE_INFINITY;
+const readHeapUsedCached = () => {
+  const now = performance.now();
+  if (now - cachedHeapAtMs >= HEAP_CACHE_TTL_MS) {
+    cachedHeapUsed = readHeapUsedUncached();
+    cachedHeapAtMs = now;
+  }
+  return cachedHeapUsed;
+};
 
 interface Growth {
   readonly name: string;
   readonly growthBytes: number;
 }
 
+class HeapTrackedSpan implements Tracer.Span {
+  readonly _tag = "Span" as const;
+  private readonly inner: Tracer.Span;
+  private readonly onEnd: (span: Tracer.Span) => void;
+
+  constructor(inner: Tracer.Span, onEnd: (span: Tracer.Span) => void) {
+    this.inner = inner;
+    this.onEnd = onEnd;
+  }
+
+  get name() {
+    return this.inner.name;
+  }
+  get spanId() {
+    return this.inner.spanId;
+  }
+  get traceId() {
+    return this.inner.traceId;
+  }
+  get parent() {
+    return this.inner.parent;
+  }
+  get annotations() {
+    return this.inner.annotations;
+  }
+  get attributes() {
+    return this.inner.attributes;
+  }
+  get status() {
+    return this.inner.status;
+  }
+  get links() {
+    return this.inner.links;
+  }
+  get sampled() {
+    return this.inner.sampled;
+  }
+  get kind() {
+    return this.inner.kind;
+  }
+
+  end(endTime: bigint, exit: Parameters<Tracer.Span["end"]>[1]): void {
+    this.onEnd(this.inner);
+    this.inner.end(endTime, exit);
+  }
+
+  attribute(key: string, value: unknown): void {
+    this.inner.attribute(key, value);
+  }
+
+  event(name: string, startTime: bigint, attributes?: Record<string, unknown>): void {
+    this.inner.event(name, startTime, attributes);
+  }
+
+  addLinks(links: ReadonlyArray<Tracer.SpanLink>): void {
+    this.inner.addLinks(links);
+  }
+}
+
 /**
  * Heap growth is approximate: it includes other fibers' allocations and GC, so it names
  * suspects, not culprits. A spike lists what was open or just grew.
  */
-export const make = (tracer: Tracer.Tracer, heapUsed: () => number = readHeapUsed) =>
+export const make = (tracer: Tracer.Tracer, heapUsed?: () => number) =>
   Effect.sync(() => {
+    const readForSpan = heapUsed ?? readHeapUsedCached;
+    const readForSample = heapUsed ?? readHeapUsedUncached;
     const open = new Map<
       Tracer.Span,
       { readonly name: string; readonly startHeap: number; readonly startTick: number }
@@ -35,30 +110,37 @@ export const make = (tracer: Tracer.Tracer, heapUsed: () => number = readHeapUse
     let cooldown = 0;
     let tick = 0;
 
+    const finishSpan = (span: Tracer.Span) => {
+      const tracked = open.get(span);
+      if (tracked === undefined) return;
+      open.delete(span);
+      // Spans open since before the spike window (e.g. long-lived subscriptions) would claim unrelated growth.
+      if (tick - tracked.startTick > SPIKE_WINDOW_SAMPLES) return;
+      const growthBytes = readForSpan() - tracked.startHeap;
+      if (growthBytes >= SPAN_GROWTH_ATTRIBUTE_BYTES) {
+        span.attribute("memory.heap_growth_bytes", growthBytes);
+        recent.push({ name: tracked.name, growthBytes, endTick: tick });
+        if (recent.length > RECENT_SPANS) recent.shift();
+      }
+    };
+
     const wrapped = Tracer.make({
       ...(tracer.context === undefined ? {} : { context: tracer.context }),
       span(options) {
         const span = tracer.span(options);
-        const startHeap = heapUsed();
+        const startHeap = readForSpan();
         open.set(span, { name: options.name, startHeap, startTick: tick });
-        const end = span.end.bind(span);
-        span.end = (endTime, exit) => {
-          open.delete(span);
-          const growthBytes = heapUsed() - startHeap;
-          if (growthBytes >= SPAN_GROWTH_ATTRIBUTE_BYTES) {
-            span.attribute("memory.heap_growth_bytes", growthBytes);
-            recent.push({ name: options.name, growthBytes, endTick: tick });
-            if (recent.length > RECENT_SPANS) recent.shift();
-          }
-          end(endTime, exit);
-        };
-        return span;
+        return new HeapTrackedSpan(span, finishSpan);
       },
     });
 
     // Untraced: it runs every second and only emits a span when the heap spikes.
     const sample = Effect.fnUntraced(function* () {
-      const heap = heapUsed();
+      const heap = readForSample();
+      if (heapUsed === undefined) {
+        cachedHeapUsed = heap;
+        cachedHeapAtMs = performance.now();
+      }
       tick++;
       samples.push(heap);
       if (samples.length > SPIKE_WINDOW_SAMPLES) samples.shift();

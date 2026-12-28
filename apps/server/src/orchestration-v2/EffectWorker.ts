@@ -1207,6 +1207,7 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
           if (free === 2 && config.hardCap > 2) return launches ? yield* launches.quotaBlocks : [];
         });
         let inFlight = 0;
+        let idlePollerActive = false;
 
         const runWorker = Effect.gen(function* () {
           while (true) {
@@ -1275,30 +1276,45 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
               continue;
             }
 
-            const nextClaimableAt = yield* worker
-              .nextClaimableAt({
-                lane,
-                delegateFilter: yield* delegateFilter(config.hardCap - inFlight),
-              })
-              .pipe(
-                Effect.catchCause((cause) =>
-                  Effect.logWarning(
-                    "Failed to read the next orchestration effect deadline",
-                    cause,
-                  ).pipe(Effect.as(Option.none<DateTime.Utc>())),
-                ),
+            // One idle worker per lane owns deadline/liveness polling; extra idle workers sleep purely
+            // on in-memory wakeup notifications so 35 fibers do not duplicate empty SQLite polls.
+            if (idlePollerActive) {
+              yield* worker.awaitWork(lane);
+              continue;
+            }
+            idlePollerActive = true;
+            yield* Effect.gen(function* () {
+              const nextClaimableAt = yield* worker
+                .nextClaimableAt({
+                  lane,
+                  delegateFilter: yield* delegateFilter(config.hardCap - inFlight),
+                })
+                .pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning(
+                      "Failed to read the next orchestration effect deadline",
+                      cause,
+                    ).pipe(Effect.as(Option.none<DateTime.Utc>())),
+                  ),
+                );
+              const now = DateTime.toEpochMillis(yield* DateTime.now);
+              const sleepMs = Option.match(nextClaimableAt, {
+                onNone: () => livenessPollIntervalMs,
+                onSome: (availableAt) => {
+                  const untilAvailable = DateTime.toEpochMillis(availableAt) - now;
+                  return Math.min(livenessPollIntervalMs, untilAvailable > 0 ? untilAvailable : 25);
+                },
+              });
+              yield* Effect.raceFirst(
+                worker.awaitWork(lane).pipe(Effect.as("notified" as const)),
+                Effect.sleep(Duration.millis(sleepMs)).pipe(Effect.as("scheduled" as const)),
               );
-            const now = DateTime.toEpochMillis(yield* DateTime.now);
-            const sleepMs = Option.match(nextClaimableAt, {
-              onNone: () => livenessPollIntervalMs,
-              onSome: (availableAt) => {
-                const untilAvailable = DateTime.toEpochMillis(availableAt) - now;
-                return Math.min(livenessPollIntervalMs, untilAvailable > 0 ? untilAvailable : 25);
-              },
-            });
-            yield* Effect.raceFirst(
-              worker.awaitWork(lane).pipe(Effect.as("notified" as const)),
-              Effect.sleep(Duration.millis(sleepMs)).pipe(Effect.as("scheduled" as const)),
+            }).pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  idlePollerActive = false;
+                }),
+              ),
             );
           }
         });

@@ -1,7 +1,9 @@
-import type { ProviderAdapterEvent } from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { routineSpan } from "@t3tools/shared/observability";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -22,6 +24,14 @@ const MAX_HOLD_NANOS = 100_000_000n;
 const STARVATION_MILLIS = 30_000;
 // Bounds snapshots held across stream queues; a full backlog makes streams wait to read more.
 const MAX_QUEUED = 4 * MAX_EVENTS;
+// Adaptive micro-batch linger: coalesces concurrent streaming snapshots across threads into one
+// SQLite transaction while flushing immediately on commands, barriers, finishing streams, or full batches.
+const VIEWED_LINGER_MS = 16;
+const BACKGROUND_LINGER_MS = 60;
+const IMMEDIATE_FLUSH_JOBS = 16;
+const IMMEDIATE_FLUSH_BYTES = 256 * 1024;
+// Effect TestClock starts at epoch 0 unless explicitly advanced; skip wall-time lingering under it.
+const LIVE_CLOCK_EPOCH_THRESHOLD_MS = 1_000_000_000_000;
 
 export const enabled = Config.Boolean("T3CODE_PROVIDER_COMMIT_BATCHING").pipe(
   Config.withDefault(true),
@@ -29,7 +39,7 @@ export const enabled = Config.Boolean("T3CODE_PROVIDER_COMMIT_BATCHING").pipe(
 );
 
 type TurnReport = Extract<
-  ProviderAdapterEvent,
+  ProviderAdapter.ProviderAdapterEvent,
   { readonly type: "turn.terminal" | "provider_turn.updated" }
 >;
 const isTurnReport = (event: { readonly type: string }): event is TurnReport =>
@@ -169,16 +179,24 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
   isViewed: (threadId: string) => boolean = () => false,
 ) {
   const wake = yield* Queue.sliding<void>(1);
+  const flushNow = yield* Queue.sliding<void>(1);
   const backlog = yield* Semaphore.make(MAX_QUEUED);
   const streams = new Set<StreamState>();
   const pending = new Set<Job>();
   let closed = false;
   let servings = 0;
+  let queuedJobs = 0;
+  let queuedBytes = 0;
+  let lingeringForBackground = false;
   // The snapshots each unfinished `barrier` write waits on.
   const waitingWrites = new Map<ReadonlySet<Job>, "command" | "background">();
+  const signalImmediateFlush = () => {
+    Queue.offerUnsafe(flushNow, undefined);
+  };
   const shutdown = Effect.gen(function* () {
     closed = true;
     yield* Queue.shutdown(wake);
+    yield* Queue.shutdown(flushNow);
     for (const job of pending) yield* job.cancel;
     yield* backlog.releaseAll;
   });
@@ -243,7 +261,11 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
       cancel: Effect.suspend(() => {
         release();
         const dequeued = job.queued;
-        job.queued = false;
+        if (dequeued) {
+          job.queued = false;
+          queuedJobs = Math.max(0, queuedJobs - 1);
+          queuedBytes = Math.max(0, queuedBytes - job.bytes);
+        }
         return Deferred.interrupt(reply).pipe(
           Effect.andThen(dequeued ? backlog.release(1) : Effect.void),
         );
@@ -259,10 +281,22 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
           return yield* Deferred.interrupt(reply);
         }
         job.queued = true;
+        queuedJobs++;
+        queuedBytes += job.bytes;
         pending.add(job);
         stream.unsettled++;
         stream.jobs.push(job);
         yield* Queue.offer(wake, undefined);
+        if (
+          queuedJobs >= IMMEDIATE_FLUSH_JOBS ||
+          queuedBytes >= IMMEDIATE_FLUSH_BYTES ||
+          stream.finishing ||
+          (lingeringForBackground &&
+            stream.priority !== undefined &&
+            isViewed(stream.priority.threadId))
+        ) {
+          signalImmediateFlush();
+        }
       }),
     );
     return Deferred.await(reply);
@@ -315,7 +349,11 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
       if (take < stream.jobs.length) reason = "limit";
       if (take === 0) break;
       const taken = stream.jobs.splice(0, take);
-      for (const job of taken) job.queued = false;
+      for (const job of taken) {
+        job.queued = false;
+        queuedJobs = Math.max(0, queuedJobs - 1);
+        queuedBytes = Math.max(0, queuedBytes - job.bytes);
+      }
       dequeued += take;
       units.push(...coalesce(taken));
       stream.servedAt = ++servings;
@@ -397,12 +435,51 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
         }
         return committed.length;
       }),
-    ).pipe(Effect.withSpan("orchestrationV2.ProviderCommitBatch.flush"));
+    ).pipe(
+      Effect.withSpan("orchestrationV2.ProviderCommitBatch.flush", { attributes: routineSpan }),
+    );
+  const computeLingerMs = (now: number): { readonly ms: number; readonly background: boolean } => {
+    if (
+      now < LIVE_CLOCK_EPOCH_THRESHOLD_MS ||
+      waitingWrites.size > 0 ||
+      queuedJobs >= IMMEDIATE_FLUSH_JOBS ||
+      queuedBytes >= IMMEDIATE_FLUSH_BYTES
+    ) {
+      return { ms: 0, background: false };
+    }
+    let hasViewed = false;
+    for (const stream of streams) {
+      if (stream.jobs.length === 0) continue;
+      if (stream.finishing) return { ms: 0, background: false };
+      if (stream.priority !== undefined && isViewed(stream.priority.threadId)) {
+        hasViewed = true;
+      }
+    }
+    return hasViewed
+      ? { ms: VIEWED_LINGER_MS, background: false }
+      : { ms: BACKGROUND_LINGER_MS, background: true };
+  };
   if (enabled) {
     yield* Effect.forever(
       Effect.gen(function* () {
+        if (queuedJobs === 0) {
+          yield* Queue.take(wake);
+          if (queuedJobs === 0) return;
+        }
+        const linger = computeLingerMs(yield* Clock.currentTimeMillis);
+        if (linger.ms > 0) {
+          lingeringForBackground = linger.background;
+          yield* Queue.take(flushNow).pipe(
+            Effect.timeoutOption(Duration.millis(linger.ms)),
+            Effect.ensuring(
+              Effect.sync(() => {
+                lingeringForBackground = false;
+              }),
+            ),
+          );
+        }
         const batch = nextBatch(yield* Clock.currentTimeMillis);
-        if (batch === undefined) return yield* Queue.take(wake);
+        if (batch === undefined) return;
         const taken = yield* commitPrefix(batch.units, batch.reason);
         let released = batch.dequeued;
         if (taken < batch.units.length) {
@@ -415,6 +492,8 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
               continue;
             }
             job.queued = true;
+            queuedJobs++;
+            queuedBytes += job.bytes;
             job.stream.jobs.unshift(job);
             released--;
           }
@@ -442,6 +521,7 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
     );
     return yield* Effect.uninterruptibleMask((restore) => {
       waitingWrites.set(jobs, priority);
+      if (jobs.size > 0) signalImmediateFlush();
       return restore(
         Effect.gen(function* () {
           for (const job of jobs) yield* job.settled;
@@ -547,7 +627,10 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
               false,
             );
           } else {
-            if (stream.unsettled > 0) stream.finishing = true;
+            if (stream.unsettled > 0) {
+              stream.finishing = true;
+              signalImmediateFlush();
+            }
             if (signal._tag === "End") reply = Effect.succeed(true);
             else if (signal._tag === "Failure") reply = Effect.failCause(signal.cause);
             else {

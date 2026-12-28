@@ -386,6 +386,39 @@ function truncateTraceAttributes(attributes: TraceAttributes): TraceAttributes {
   return truncated ?? attributes;
 }
 
+function compactAndTruncateAttributes(entries: Iterable<[string, unknown]>): TraceAttributes {
+  const result: Record<string, unknown> = {};
+  let state: NormalizeState | undefined;
+  for (const [key, value] of entries) {
+    if (value === undefined) continue;
+    if (typeof value === "string") {
+      if (ALWAYS_TRUNCATED_TRACE_ATTRIBUTES.has(key)) {
+        result[key] =
+          value.length <= TRACE_ATTRIBUTE_TRUNCATED_LENGTH
+            ? value
+            : truncateTraceString(value, TRACE_ATTRIBUTE_TRUNCATED_LENGTH);
+      } else {
+        result[key] =
+          value.length <= TRACE_ATTRIBUTE_MAX_LENGTH
+            ? value
+            : truncateTraceString(value, TRACE_ATTRIBUTE_MAX_LENGTH);
+      }
+      continue;
+    }
+    if (value === null || typeof value === "boolean") {
+      result[key] = value;
+      continue;
+    }
+    if (typeof value === "number") {
+      result[key] = Number.isFinite(value) ? value : String(value);
+      continue;
+    }
+    state ??= { seen: new WeakSet(), remainingNodes: TRACE_ATTRIBUTE_MAX_NODES };
+    result[key] = truncateNestedValue(normalizeJsonValue(value, state));
+  }
+  return result;
+}
+
 function spanToTraceRecord(span: SerializableSpan): EffectTraceRecord {
   const status = span.status as Extract<Tracer.SpanStatus, { _tag: "Ended" }>;
   const parentSpanId = Option.getOrUndefined(span.parent)?.spanId;
@@ -401,19 +434,23 @@ function spanToTraceRecord(span: SerializableSpan): EffectTraceRecord {
     startTimeUnixNano: String(status.startTime),
     endTimeUnixNano: String(status.endTime),
     durationMs: Number(status.endTime - status.startTime) / 1_000_000,
-    attributes: truncateTraceAttributes(
-      compactTraceAttributes(Object.fromEntries(span.attributes)),
-    ),
-    events: span.events.map(([name, startTime, attributes]) => ({
-      name,
-      timeUnixNano: String(startTime),
-      attributes: truncateTraceAttributes(compactTraceAttributes(attributes)),
-    })),
-    links: span.links.map((link) => ({
-      traceId: link.span.traceId,
-      spanId: link.span.spanId,
-      attributes: truncateTraceAttributes(compactTraceAttributes(link.attributes)),
-    })),
+    attributes: compactAndTruncateAttributes(span.attributes),
+    events:
+      span.events.length === 0
+        ? []
+        : span.events.map(([name, startTime, attributes]) => ({
+            name,
+            timeUnixNano: String(startTime),
+            attributes: compactAndTruncateAttributes(Object.entries(attributes)),
+          })),
+    links:
+      span.links.length === 0
+        ? []
+        : span.links.map((link) => ({
+            traceId: link.span.traceId,
+            spanId: link.span.spanId,
+            attributes: compactAndTruncateAttributes(Object.entries(link.attributes)),
+          })),
     exit: formatTraceExit(status.exit),
   };
 }
@@ -422,7 +459,9 @@ function spanToTraceRecord(span: SerializableSpan): EffectTraceRecord {
 const URL_CREDENTIAL_PARAMS = /(^|[?&"\s])(wsTicket|dpop)=[^&#"\\\s]*/g;
 
 const redactUrlCredentials = (text: string) =>
-  text.replace(URL_CREDENTIAL_PARAMS, "$1$2=<redacted>");
+  !text.includes("wsTicket=") && !text.includes("dpop=")
+    ? text
+    : text.replace(URL_CREDENTIAL_PARAMS, "$1$2=<redacted>");
 
 export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: TraceSinkOptions) {
   const sink = yield* makeAsyncRotatingFileSink({

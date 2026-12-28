@@ -452,24 +452,27 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       readonly effect_type: string;
       readonly thread_id: string;
     }
-    // Settling an effect can free capacity in its lane and unblock its thread's later effects,
-    // nothing else. An idle lane that wakes scans the whole backlog to find that out.
+    // Settling an effect unblocks its thread's later pending effects; the worker that just
+    // settled already loops to claim the next job in its own lane, so only wake when pending work exists.
     const wakeAfterSettling = (settled: SettledRow) =>
       sql<{ readonly effect_type: string }>`
         SELECT DISTINCT effect_type FROM orchestration_v2_effect_outbox
         WHERE thread_id = ${settled.thread_id} AND status = 'pending'
       `.pipe(
-        Effect.map((pending) => [
-          ...new Set(
-            [settled, ...pending].map(({ effect_type }): EffectLane =>
-              Object.hasOwn(EFFECT_LANE_BY_TYPE, effect_type)
-                ? EFFECT_LANE_BY_TYPE[effect_type as OrchestrationEffectRequestV2["type"]]
-                : "housekeeping",
+        Effect.map((pending) => {
+          if (pending.length === 0) return [] as ReadonlyArray<EffectLane>;
+          return [
+            ...new Set(
+              pending.map(({ effect_type }): EffectLane =>
+                Object.hasOwn(EFFECT_LANE_BY_TYPE, effect_type)
+                  ? EFFECT_LANE_BY_TYPE[effect_type as OrchestrationEffectRequestV2["type"]]
+                  : "housekeeping",
+              ),
             ),
-          ),
-        ]),
+          ];
+        }),
         Effect.orElseSucceed(() => EFFECT_LANES),
-        Effect.flatMap((lanes) => notifyAvailable(lanes)),
+        Effect.flatMap((lanes) => (lanes.length === 0 ? Effect.void : notifyAvailable(lanes))),
       );
     // Retry backoff must block later effects so turns cannot race a pending rollback.
     const claimableCandidatePredicate = (

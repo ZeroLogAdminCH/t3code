@@ -6,7 +6,6 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Ref from "effect/Ref";
 
 export interface ResourceAttributionRecord {
   readonly component: string;
@@ -35,40 +34,64 @@ function nonNegativeInteger(value: number | undefined, fallback: number): number
   return Math.max(0, Math.round(value));
 }
 
-const make = Effect.fn("resourceTelemetry.resourceAttribution.make")(function* () {
-  const entries = yield* Ref.make(new Map<string, ResourceAttributionEntry>());
+interface MutableResourceAttributionEntry {
+  readonly component: string;
+  readonly operation: string;
+  logicalReadBytes: number;
+  logicalWriteBytes: number;
+  count: number;
+  durationMs: number;
+}
+
+const make = Effect.sync(() => {
+  const entries = new Map<string, MutableResourceAttributionEntry>();
 
   const record: ResourceAttribution["Service"]["record"] = (input) =>
-    Ref.update(entries, (current) => {
-      const next = new Map(current);
+    Effect.sync(() => {
       const entryKey = key(input);
-      const existing = next.get(entryKey);
-      next.set(entryKey, {
-        component: input.component,
-        operation: input.operation,
-        logicalReadBytes:
-          (existing?.logicalReadBytes ?? 0) + nonNegativeInteger(input.logicalReadBytes, 0),
-        logicalWriteBytes:
-          (existing?.logicalWriteBytes ?? 0) + nonNegativeInteger(input.logicalWriteBytes, 0),
-        count: (existing?.count ?? 0) + nonNegativeInteger(input.count, 1),
-        durationMs: (existing?.durationMs ?? 0) + nonNegativeInteger(input.durationMs, 0),
-      });
-      return next;
+      const existing = entries.get(entryKey);
+      const readBytes = nonNegativeInteger(input.logicalReadBytes, 0);
+      const writeBytes = nonNegativeInteger(input.logicalWriteBytes, 0);
+      const count = nonNegativeInteger(input.count, 1);
+      const durationMs = nonNegativeInteger(input.durationMs, 0);
+      if (existing === undefined) {
+        entries.set(entryKey, {
+          component: input.component,
+          operation: input.operation,
+          logicalReadBytes: readBytes,
+          logicalWriteBytes: writeBytes,
+          count,
+          durationMs,
+        });
+      } else {
+        existing.logicalReadBytes += readBytes;
+        existing.logicalWriteBytes += writeBytes;
+        existing.count += count;
+        existing.durationMs += durationMs;
+      }
     });
 
   return ResourceAttribution.of({
     record,
     snapshot: Effect.gen(function* () {
       const readAt = yield* DateTime.now;
-      const current = yield* Ref.get(entries);
+      const list: Array<ResourceAttributionEntry> = [];
+      for (const entry of entries.values()) {
+        list.push({
+          component: entry.component,
+          operation: entry.operation,
+          logicalReadBytes: entry.logicalReadBytes,
+          logicalWriteBytes: entry.logicalWriteBytes,
+          count: entry.count,
+          durationMs: entry.durationMs,
+        });
+      }
       return {
         readAt,
-        entries: [...current.values()].toSorted(
-          (left, right) => right.logicalWriteBytes - left.logicalWriteBytes,
-        ),
+        entries: list.toSorted((left, right) => right.logicalWriteBytes - left.logicalWriteBytes),
       };
     }),
   });
 });
 
-export const layer = Layer.effect(ResourceAttribution, make());
+export const layer = Layer.effect(ResourceAttribution, make);

@@ -242,13 +242,15 @@ const settingPragma = new RegExp(
 );
 
 // One thread history page can read more than SQLite's default 2 MiB cache holds.
-// Every pooled reader can fill its own cache, and 64 MiB measured no faster than this.
-const READER_CACHE_KIB = 16 * 1024;
+// Every pooled reader can fill its own cache; 8 MiB × 2 readers bounds steady-state memory.
+const READER_CACHE_KIB = 8 * 1024;
+const SIGNAL_POOL_SLOTS = 256;
 
 // Inline worker source also runs in bundles and single-executable builds without module files.
 const workerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
 const { DatabaseSync } = require("node:sqlite");
+const signalView = workerData.signalBuffer ? new Int32Array(workerData.signalBuffer) : undefined;
 const describe = (error) => ({
   message: String(error && error.message ? error.message : error),
   code: error && error.code,
@@ -304,7 +306,10 @@ parentPort.on("message", (request) => {
     parentPort.close();
     return;
   }
-  const { id, values, raw, safeIntegers, received, savepoints, batch } = request;
+  const { id, values, raw, safeIntegers, received, signalSlot, savepoints, batch } = request;
+  const useSignalPool = signalSlot !== undefined && signalView !== undefined;
+  const signal = useSignalPool ? signalView : received;
+  const signalOffset = useSignalPool ? signalSlot * 2 : 0;
   let sql = request.sql;
   let operation = "open";
   let iterator;
@@ -317,7 +322,7 @@ parentPort.on("message", (request) => {
       atomic = true;
     }
     for (const savepoint of savepoints) db.exec(savepoint);
-    const canceled = () => workerData.readOnly && Atomics.load(received, 1);
+    const canceled = () => workerData.readOnly && Atomics.load(signal, signalOffset + 1);
     let rows = [];
     let bytes = 0;
     let pendingBatch = false;
@@ -354,9 +359,9 @@ parentPort.on("message", (request) => {
         }
         if (rows.length > 0 && (rows.length >= 16384 || bytes + rowBytes > 8 * 1024 * 1024)) {
           // Build the next batch during receipt, but allow only one unacknowledged message.
-          if (pendingBatch) Atomics.wait(received, 0, 0);
+          if (pendingBatch) Atomics.wait(signal, signalOffset, 0);
           if (canceled()) break;
-          Atomics.store(received, 0, 0);
+          Atomics.store(signal, signalOffset, 0);
           parentPort.postMessage({ id, rows, more: true });
           rows = [];
           bytes = 0;
@@ -369,7 +374,7 @@ parentPort.on("message", (request) => {
       reportSetting(entry, sql);
       counts?.push(count);
     }
-    if (pendingBatch) Atomics.wait(received, 0, 0);
+    if (pendingBatch) Atomics.wait(signal, signalOffset, 0);
     if (atomic) {
       db.exec("COMMIT");
       atomic = false;
@@ -629,6 +634,14 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   let writerClosed = false;
 
   const start = () => {
+    const signalBuffer = new SharedArrayBuffer(
+      SIGNAL_POOL_SLOTS * 2 * Int32Array.BYTES_PER_ELEMENT,
+    );
+    const signalView = new Int32Array(signalBuffer);
+    const freeSignalSlots = Array.from(
+      { length: SIGNAL_POOL_SLOTS },
+      (_, index) => SIGNAL_POOL_SLOTS - 1 - index,
+    );
     const worker = new NodeWorkerThreads.Worker(workerSource, {
       eval: true,
       workerData: {
@@ -638,10 +651,12 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         allowExtension: false,
         prepareCacheSize: 200,
         settings: [...settings.values()],
+        signalBuffer,
       },
     });
-    // Materialize nested savepoints with the next statement; empty jobs need no worker round trip.
+    // Materialize nested savepoints and deferred releases with the next statement; empty jobs need no worker round trip.
     const pendingSavepoints: string[] = [];
+    let inTransaction = false;
     let announce: (startup: WorkerStartup) => void = () => {};
     const started = new Promise<WorkerStartup>((resolve) => {
       announce = resolve;
@@ -651,16 +666,31 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       number,
       {
         readonly endsTransaction: boolean;
-        readonly received: Int32Array;
+        readonly signal: Int32Array;
+        readonly signalOffset: number;
+        readonly signalSlot: number | undefined;
+        finished: boolean;
         readonly rows: Array<unknown>;
         readonly resume: (reply: WorkerReply) => void;
       }
     >();
+    const releaseSignalSlot = (request: {
+      finished: boolean;
+      readonly signalSlot: number | undefined;
+    }) => {
+      request.finished = true;
+      if (request.signalSlot !== undefined) {
+        freeSignalSlots.push(request.signalSlot);
+      }
+    };
     const stop = (message: string) => {
       stoppedMessage = message;
+      inTransaction = false;
+      pendingSavepoints.length = 0;
       announce({ type: "unavailable", message });
       if (current?.worker === worker) current = undefined;
       for (const [id, request] of pending) {
+        releaseSignalSlot(request);
         request.resume(
           request.endsTransaction
             ? { id, rows: [] }
@@ -687,11 +717,12 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       if (request === undefined) return;
       if ("rows" in reply && reply.more) {
         for (const row of reply.rows) request.rows.push(row);
-        Atomics.store(request.received, 0, 1);
-        Atomics.notify(request.received, 0);
+        Atomics.store(request.signal, request.signalOffset, 1);
+        Atomics.notify(request.signal, request.signalOffset);
         return;
       }
       pending.delete(reply.id);
+      releaseSignalSlot(request);
       if (pending.size === 0) worker.unref();
       options.onReply?.();
       if ("rows" in reply && request.rows.length > 0) {
@@ -718,13 +749,26 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         const safeIntegers = Boolean(Context.get(fiber.context, Client.SafeIntegers));
         const reply = Effect.callback<ReadonlyArray<any>, SqlError.SqlError>((resume) => {
           const id = nextRequestId++;
-          // A late batch acknowledgment in slot 0 must not clear the cancellation flag in slot 1.
-          const received = new Int32Array(new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT));
-          pending.set(id, {
+          // Reuse a pre-allocated slot from the worker's SharedArrayBuffer to avoid per-query SAB allocation.
+          // A late batch acknowledgment in slot + 0 must not clear the cancellation flag in slot + 1.
+          const signalSlot = freeSignalSlots.pop();
+          const signal =
+            signalSlot !== undefined
+              ? signalView
+              : new Int32Array(new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT));
+          const signalOffset = signalSlot !== undefined ? signalSlot * 2 : 0;
+          if (signalSlot !== undefined) {
+            Atomics.store(signal, signalOffset, 0);
+            Atomics.store(signal, signalOffset + 1, 0);
+          }
+          const entry = {
             endsTransaction,
-            received,
-            rows: [],
-            resume: (reply) => {
+            signal,
+            signalOffset,
+            signalSlot,
+            finished: false,
+            rows: [] as Array<unknown>,
+            resume: (reply: WorkerReply) => {
               if ("error" in reply)
                 return resume(Effect.fail(failedWith(reply.error, reply.error.operation)));
               if (!reply.counts) return resume(Effect.succeed(reply.rows));
@@ -739,7 +783,8 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
                 ),
               );
             },
-          });
+          };
+          pending.set(id, entry);
           if (pending.size === 1) worker.ref();
           const cached = "sql" in input && input.cached && !hasLargeBinding(input.params);
           const message = {
@@ -747,14 +792,15 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             safeIntegers,
             ...input,
             cached,
-            received,
-            savepoints: [...pendingSavepoints],
+            ...(signalSlot !== undefined ? { signalSlot } : { received: signal }),
+            savepoints: pendingSavepoints.length === 0 ? [] : [...pendingSavepoints],
           };
           try {
             // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
             worker.postMessage(message);
           } catch (error) {
             pending.delete(id);
+            releaseSignalSlot(entry);
             if (pending.size === 0) worker.unref();
             throw error;
           }
@@ -762,7 +808,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
           pendingSavepoints.length = 0;
           if (options.role === "writer") return;
           return Effect.sync(() => {
-            Atomics.store(received, 1, 1);
+            if (!entry.finished) Atomics.store(signal, signalOffset + 1, 1);
           });
         });
         // A posted write runs to the end, as it did on the event loop; the caller and its lock
@@ -823,6 +869,20 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             pendingSavepoints.push(statement);
             return Effect.succeed([]);
           }
+          if (!readOnly) {
+            const release = /^RELEASE SAVEPOINT (effect_sql_\d+)$/.exec(statement);
+            if (release !== null) {
+              const pendingIndex = pendingSavepoints.lastIndexOf(`SAVEPOINT ${release[1]}`);
+              if (pendingIndex !== -1) {
+                pendingSavepoints.splice(pendingIndex, 1);
+                return Effect.succeed([]);
+              }
+              if (inTransaction) {
+                pendingSavepoints.push(statement);
+                return Effect.succeed([]);
+              }
+            }
+          }
           const rollback = /^ROLLBACK TO SAVEPOINT (effect_sql_\d+)$/.exec(statement);
           if (rollback !== null) {
             const pending = pendingSavepoints.lastIndexOf(`SAVEPOINT ${rollback[1]}`);
@@ -831,7 +891,12 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
               return Effect.succeed([]);
             }
           }
-          if (statement === "COMMIT" || statement === "ROLLBACK") pendingSavepoints.length = 0;
+          if (statement === "COMMIT" || statement === "ROLLBACK") {
+            pendingSavepoints.length = 0;
+            inTransaction = false;
+          } else if (!readOnly && /^\s*BEGIN\b/i.test(statement)) {
+            inTransaction = true;
+          }
           return quietRollback(
             statement,
             request({
@@ -841,6 +906,12 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
               values: false,
               raw: false,
             }),
+          ).pipe(
+            Effect.tapError(() =>
+              Effect.sync(() => {
+                if (!readOnly && /^\s*BEGIN\b/i.test(statement)) inTransaction = false;
+              }),
+            ),
           );
         });
         return rowTransform ? Effect.map(effect, rowTransform) : effect;

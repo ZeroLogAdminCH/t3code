@@ -453,11 +453,16 @@ const layerHttpServer = Layer.unwrap(
         host: bindHost,
         port: config.port,
         gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
-        // Context takeover stays enabled (ws default) so the compression
-        // window is shared across frames — that also makes small frames cheap
-        // to compress, so no size threshold is set (ws only honors
-        // `threshold` when context takeover is disabled).
-        websocket: { perMessageDeflate: true },
+        // Context takeover stays on (ws default) so small frames stay cheap to compress
+        // without a size threshold. Level 1 cuts deflate CPU while keeping wire sizes in budget.
+        websocket: {
+          perMessageDeflate: {
+            zlibDeflateOptions: {
+              level: 1,
+              memLevel: 7,
+            },
+          },
+        },
       },
     );
     const layerServe = needsLoopbackClaim(yield* HostProcess.Platform, bindHost)
