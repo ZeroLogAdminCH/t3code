@@ -15,9 +15,9 @@ const REPORTED_SPANS = 8;
 
 const readHeapUsedUncached = () => NodeV8.getHeapStatistics().used_heap_size;
 
-// Cache NodeV8.getHeapStatistics() briefly on the hot span path (~40 calls/s max vs 40k/s)
+// Cache NodeV8.getHeapStatistics() briefly on the hot span path (~10 calls/s max vs 40k/s)
 // while keeping injected test probes uncached and deterministic.
-const HEAP_CACHE_TTL_MS = 25;
+const HEAP_CACHE_TTL_MS = 100;
 let cachedHeapUsed = 0;
 let cachedHeapAtMs = Number.NEGATIVE_INFINITY;
 const readHeapUsedCached = () => {
@@ -128,6 +128,17 @@ export const make = (tracer: Tracer.Tracer, heapUsed?: () => number) =>
       ...(tracer.context === undefined ? {} : { context: tracer.context }),
       span(options) {
         const span = tracer.span(options);
+        // Skip per-span heap bookkeeping for ultra-hot SQLite and VCS cache micro-spans in production.
+        if (
+          heapUsed === undefined &&
+          (options.name === "sqlite" ||
+            options.name === "sql.transaction" ||
+            options.name === "VcsProjectConfig.resolveKind" ||
+            options.name === "VcsDriverRegistry.detect" ||
+            options.name === "VcsDriverRegistry.resolve")
+        ) {
+          return span;
+        }
         const startHeap = readForSpan();
         open.set(span, { name: options.name, startHeap, startTick: tick });
         return new HeapTrackedSpan(span, finishSpan);

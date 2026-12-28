@@ -4,6 +4,7 @@ import {
   type AcpRegistryListProvidersInput,
   type AcpRegistrySetProviderInput,
 } from "@t3tools/contracts/acpRegistry";
+import { routineSpan } from "@t3tools/shared/observability";
 import { AgentToolsListError } from "@t3tools/contracts/agentTools";
 import type { ApplicationStoredEvent } from "@t3tools/contracts/applicationEvent";
 import {
@@ -1924,9 +1925,9 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       });
     });
 
-    const projectShellItems = Effect.fn("ws.orchestrationV2.projectShellItems")(function* (
-      events: ReadonlyArray<ShellApplicationEvent>,
-    ) {
+    const projectShellItems = Effect.fn("ws.orchestrationV2.projectShellItems", {
+      attributes: routineSpan,
+    })(function* (events: ReadonlyArray<ShellApplicationEvent>) {
       const coalesced = coalesceShellApplicationEvents(events);
       const missing = coalesced.flatMap((stored) =>
         "event" in stored && !shellReads.has(stored.event) ? [stored.event] : [],
@@ -1980,7 +1981,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
 
     const toShellStream = <E, R>(stream: Stream.Stream<ShellApplicationEvent, E, R>) =>
       stream.pipe(
-        Stream.groupedWithin(SHELL_EVENT_BATCH_SIZE, Duration.millis(50)),
+        Stream.groupedWithin(SHELL_EVENT_BATCH_SIZE, Duration.millis(100)),
         Stream.mapEffect((events) => projectShellItems(Array.from(events))),
         Stream.flatMap(Stream.fromIterable),
       );

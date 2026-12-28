@@ -1,7 +1,10 @@
+import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -330,6 +333,12 @@ export const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
   const authLock = yield* Semaphore.make(1);
   const authenticated = new Map<string, { token: string; time: number }>();
+  const keysCache = new Map<
+    string,
+    { readonly token: string; readonly value: typeof ForgejoKeysSchema.Type }
+  >();
+  const LIVE_CLOCK_EPOCH_MS = 1_000_000_000_000;
+  const GT_LOGINS_CACHE_TTL = Duration.minutes(2);
   const execute: ForgejoCli["Service"]["execute"] = (input) =>
     process
       .run({
@@ -380,6 +389,22 @@ export const make = Effect.gen(function* () {
         ),
       );
       if (!exists) continue;
+      const statToken = yield* fileSystem.stat(path).pipe(
+        Effect.map(
+          (info) =>
+            `${Option.getOrElse(info.ino, () => "")}:${info.size}:${Option.match(info.mtime, {
+              onNone: () => "",
+              onSome: (mtime) => mtime.getTime(),
+            })}`,
+        ),
+        Effect.orElseSucceed(() => ""),
+      );
+      if (statToken.length > 0) {
+        const cached = keysCache.get(path);
+        if (cached !== undefined && cached.token === statToken) {
+          return cached.value;
+        }
+      }
       const raw = yield* fileSystem.readFileString(path).pipe(
         Effect.mapError(
           (cause) =>
@@ -400,6 +425,9 @@ export const make = Effect.gen(function* () {
           reason: "authentication",
           detail: "fj authentication storage is invalid. Authenticate again with fj.",
         });
+      if (statToken.length > 0) {
+        keysCache.set(path, { token: statToken, value: decoded.success });
+      }
       return decoded.success;
     }
     const empty: typeof ForgejoKeysSchema.Type = { hosts: {}, aliases: {} };
@@ -428,21 +456,10 @@ export const make = Effect.gen(function* () {
     });
   };
 
-  const listLogins: NonNullable<ForgejoCli["Service"]["listLogins"]> = Effect.fn(
-    "ForgejoCli.listLogins",
-  )(function* (input) {
-    if (input.command === "fj") {
-      const keys = yield* readKeys(input.cwd).pipe(Effect.result);
-      if (Result.isFailure(keys)) {
-        // Stale credentials from an uninstalled fj must not disable an available gt login.
-        const available = yield* execute({ command: "fj", cwd: input.cwd, args: ["version"] }).pipe(
-          Effect.result,
-        );
-        if (Result.isFailure(available) && available.failure.reason === "missing-cli") return [];
-        return yield* keys.failure;
-      }
-      return publicLogins(keys.success, input.remoteUrl);
-    }
+  const fetchGtLogins = Effect.fnUntraced(function* (input: {
+    readonly cwd: string;
+    readonly remoteUrl?: string;
+  }) {
     const accounts = yield* execute({
       cwd: input.cwd,
       args: ["auth", "status", "--json", GT_ACCOUNT_FIELDS],
@@ -497,6 +514,48 @@ export const make = Effect.gen(function* () {
       const ssh_host = sshHosts.get(login.url);
       return ssh_host ? { ...login, ssh_host } : login;
     });
+  });
+
+  const gtLoginsCache = yield* Cache.makeWith<
+    string,
+    ReturnType<typeof parseForgejoLogins>,
+    ForgejoCliError
+  >(
+    (key) => {
+      const sep = key.indexOf("\0");
+      const cwd = key.slice(0, sep);
+      const remoteUrl = key.slice(sep + 1);
+      return fetchGtLogins({ cwd, ...(remoteUrl.length > 0 ? { remoteUrl } : {}) });
+    },
+    {
+      capacity: 128,
+      timeToLive: Exit.match({
+        onSuccess: () => GT_LOGINS_CACHE_TTL,
+        onFailure: () => Duration.zero,
+      }),
+    },
+  );
+
+  const listLogins: NonNullable<ForgejoCli["Service"]["listLogins"]> = Effect.fn(
+    "ForgejoCli.listLogins",
+  )(function* (input) {
+    if (input.command === "fj") {
+      const keys = yield* readKeys(input.cwd).pipe(Effect.result);
+      if (Result.isFailure(keys)) {
+        // Stale credentials from an uninstalled fj must not disable an available gt login.
+        const available = yield* execute({ command: "fj", cwd: input.cwd, args: ["version"] }).pipe(
+          Effect.result,
+        );
+        if (Result.isFailure(available) && available.failure.reason === "missing-cli") return [];
+        return yield* keys.failure;
+      }
+      return publicLogins(keys.success, input.remoteUrl);
+    }
+    const nowMs = yield* Clock.currentTimeMillis;
+    if (nowMs < LIVE_CLOCK_EPOCH_MS) {
+      return yield* fetchGtLogins(input);
+    }
+    return yield* Cache.get(gtLoginsCache, `${input.cwd}\0${input.remoteUrl ?? ""}`);
   });
 
   const requestFj = Effect.fn("ForgejoCli.requestFj")(

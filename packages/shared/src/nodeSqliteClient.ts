@@ -244,6 +244,7 @@ const settingPragma = new RegExp(
 // One thread history page can read more than SQLite's default 2 MiB cache holds.
 // Every pooled reader can fill its own cache; 8 MiB × 2 readers bounds steady-state memory.
 const READER_CACHE_KIB = 8 * 1024;
+const READER_IDLE_CLOSE_MS = 60_000;
 const SIGNAL_POOL_SLOTS = 256;
 
 // Inline worker source also runs in bundles and single-executable builds without module files.
@@ -618,6 +619,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   readonly readOnly: boolean;
   readonly whileWaiting: WhileWaiting;
   readonly onReply?: () => void;
+  readonly idleCloseMs?: number;
 }) {
   const label = options.role === "reader" ? "Database reader" : "Database writer";
   const readOnly = options.readOnly;
@@ -628,6 +630,13 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         readonly started: Promise<WorkerStartup>;
       }
     | undefined;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearIdleClose = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+  };
   let nextRequestId = 0;
   // Pragmas callers set on the writer, such as foreign_keys; a replacement starts with them.
   const settings = new Map<string, string>();
@@ -723,7 +732,21 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       }
       pending.delete(reply.id);
       releaseSignalSlot(request);
-      if (pending.size === 0) worker.unref();
+      if (pending.size === 0) {
+        worker.unref();
+        const idleCloseMs = options.idleCloseMs;
+        if (idleCloseMs !== undefined && idleCloseMs > 0 && current?.worker === worker) {
+          clearIdleClose();
+          // oxlint-disable-next-line effecttsgo/global-timers -- Unref'd worker reaper outside any Effect fiber.
+          idleTimer = setTimeout(() => {
+            idleTimer = undefined;
+            if (current?.worker === worker && pending.size === 0 && !inTransaction) {
+              retire(worker);
+            }
+          }, idleCloseMs);
+          idleTimer.unref?.();
+        }
+      }
       options.onReply?.();
       if ("rows" in reply && request.rows.length > 0) {
         for (const row of reply.rows) request.rows.push(row);
@@ -785,7 +808,10 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             },
           };
           pending.set(id, entry);
-          if (pending.size === 1) worker.ref();
+          if (pending.size === 1) {
+            clearIdleClose();
+            worker.ref();
+          }
           const cached = "sql" in input && input.cached && !hasLargeBinding(input.params);
           const message = {
             id,
@@ -926,6 +952,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
 
   yield* Effect.addFinalizer(() =>
     Effect.promise(async () => {
+      clearIdleClose();
       writerClosed = options.role === "writer";
       const open = current;
       if (open === undefined) return;
@@ -942,6 +969,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   );
 
   const retire = (worker: NodeWorkerThreads.Worker) => {
+    clearIdleClose();
     if (current?.worker === worker) current = undefined;
     void worker.terminate();
   };
@@ -1003,12 +1031,14 @@ const makeReader = Effect.fnUntraced(function* (
   filename: string,
   pool: { unavailable: boolean },
   whileWaiting: WhileWaiting,
+  idleCloseMs?: number,
 ) {
   const acquire = yield* makeWorkerConnection({
     filename,
     role: "reader",
     readOnly: true,
     whileWaiting,
+    ...(idleCloseMs === undefined ? {} : { idleCloseMs }),
   });
   const scope = yield* Effect.scope;
   const context = yield* Effect.context<never>();
@@ -1374,9 +1404,17 @@ const make = Effect.fn("makeWithDatabase")(function* (
   const readerPool = { unavailable: false };
   const readers =
     options.readerWorker && isFileDatabase
-      ? yield* Effect.forEach(Array.from({ length: READER_POOL_SIZE }), () =>
+      ? yield* Effect.forEach(Array.from({ length: READER_POOL_SIZE }), (_, index) =>
           Effect.map(
-            Effect.all([makeReader(options.filename, readerPool, whileWaiting), Semaphore.make(1)]),
+            Effect.all([
+              makeReader(
+                options.filename,
+                readerPool,
+                whileWaiting,
+                index > 0 ? READER_IDLE_CLOSE_MS : undefined,
+              ),
+              Semaphore.make(1),
+            ]),
             ([acquire, lock]) => ({
               acquire,
               lock,

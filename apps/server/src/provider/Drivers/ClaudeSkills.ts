@@ -452,15 +452,44 @@ function isInsideDirectory(path: Path.Path, directory: string, candidate: string
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
-const readPluginManifest = Effect.fn("readPluginManifest")(function* (pluginPath: string) {
+const PLUGIN_MANIFEST_CACHE_CAPACITY = 512;
+const pluginManifestCache = new Map<
+  string,
+  { readonly token: string; readonly manifest: typeof PluginManifest.Type | undefined }
+>();
+
+const readPluginManifest = Effect.fnUntraced(function* (pluginPath: string) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  return yield* fileSystem
-    .readFileString(path.join(pluginPath, ".claude-plugin", "plugin.json"))
-    .pipe(
-      Effect.flatMap(Schema.decodeUnknownEffect(PluginManifest)),
-      Effect.orElseSucceed(() => undefined),
-    );
+  const manifestPath = path.join(pluginPath, ".claude-plugin", "plugin.json");
+  const token = yield* fileSystem.stat(manifestPath).pipe(
+    Effect.map(
+      (info) =>
+        `${Option.getOrElse(info.ino, () => "")}:${info.size}:${Option.match(info.mtime, {
+          onNone: () => "",
+          onSome: (mtime) => mtime.getTime(),
+        })}`,
+    ),
+    Effect.orElseSucceed(() => "-"),
+  );
+  const cached = pluginManifestCache.get(manifestPath);
+  if (cached !== undefined && cached.token === token) {
+    return cached.manifest;
+  }
+  const manifest =
+    token === "-"
+      ? undefined
+      : yield* fileSystem.readFileString(manifestPath).pipe(
+          Effect.flatMap(Schema.decodeUnknownEffect(PluginManifest)),
+          Effect.orElseSucceed(() => undefined),
+        );
+  pluginManifestCache.delete(manifestPath);
+  pluginManifestCache.set(manifestPath, { token, manifest });
+  if (pluginManifestCache.size > PLUGIN_MANIFEST_CACHE_CAPACITY) {
+    const oldest = pluginManifestCache.keys().next().value;
+    if (oldest !== undefined) pluginManifestCache.delete(oldest);
+  }
+  return manifest;
 });
 
 /** Declared skill folders that exist inside the install, through symlinks too, as the native loader requires. */

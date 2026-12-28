@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- index swaps hold Git's lock, review copies need ctime, and checkout defaults read host CPU parallelism
 import { graphemePrefix } from "@t3tools/shared/graphemes";
+import { routineSpan } from "@t3tools/shared/observability";
 import * as NodeBuffer from "node:buffer";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -4312,97 +4313,287 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     string,
     { readonly token: string; readonly hash: string; readonly names: ReadonlySet<string> }
   >();
+  const baseBranchConfigCache = new Map<
+    string,
+    {
+      readonly stdout: string;
+      readonly envFingerprint: string;
+      readonly files: ReadonlyArray<{ readonly filePath: string; readonly token: string }>;
+    }
+  >();
+  const looseRefDirCache = new Map<
+    string,
+    {
+      readonly token: string;
+      readonly subdirs: ReadonlyArray<string>;
+      readonly entries: ReadonlyArray<string>;
+      readonly remoteHeads: ReadonlyArray<string>;
+    }
+  >();
+  const baseBranchStampCache = new Map<
+    string,
+    {
+      readonly configStdout: string;
+      readonly packedToken: string;
+      readonly reftableToken: string;
+      readonly dirTokens: ReadonlyArray<{ readonly dir: string; readonly token: string }>;
+      readonly remoteHeadTokens: ReadonlyArray<{ readonly head: string; readonly token: string }>;
+      readonly stamp: string;
+    }
+  >();
+  const LIVE_STAT_STABILITY_MS = 1_500;
   const sha256Hex = (text: string) =>
     Effect.map(digest.digest(Digest.sha256, new TextEncoder().encode(text)), Hex.encode);
-  const readBaseBranchInputsStamp = Effect.fn("GitVcsDriverCore.readBaseBranchInputsStamp")(
-    function* (cwd: string, gitCommonDir: string) {
+  const readBaseBranchInputsStamp = Effect.fn("GitVcsDriverCore.readBaseBranchInputsStamp", {
+    attributes: routineSpan,
+  })(function* (cwd: string, gitCommonDir: string) {
+    const nowMs = yield* Clock.currentTimeMillis;
+    const hostEnv = yield* HostProcess.Environment;
+    const envFingerprint = [
+      hostEnv.GIT_CONFIG_GLOBAL ?? "",
+      hostEnv.GIT_CONFIG_SYSTEM ?? "",
+      hostEnv.GIT_CONFIG_NOSYSTEM ?? "",
+      hostEnv.GIT_CONFIG_PARAMETERS ?? "",
+      hostEnv.GIT_CONFIG_COUNT ?? "",
+      hostEnv.HOME ?? "",
+      hostEnv.XDG_CONFIG_HOME ?? "",
+    ].join("\0");
+    const statInfo = (target: string) =>
+      fileSystem.stat(target).pipe(
+        Effect.map((info) => {
+          const mtimeMs = Option.match(info.mtime, {
+            onNone: () => 0,
+            onSome: (mtime) => mtime.getTime(),
+          });
+          const token = `${Option.getOrElse(info.ino, () => "")}:${info.size}:${mtimeMs}`;
+          const stable = nowMs >= 1_000_000_000_000 && nowMs - mtimeMs >= LIVE_STAT_STABILITY_MS;
+          return { token, stable };
+        }),
+        Effect.catchReason("PlatformError", "NotFound", () =>
+          Effect.succeed({ token: "-", stable: true }),
+        ),
+      );
+    const statToken = (target: string) => Effect.map(statInfo(target), ({ token }) => token);
+
+    let configStdout: string | undefined;
+    const cachedConfig = baseBranchConfigCache.get(gitCommonDir);
+    if (cachedConfig !== undefined && cachedConfig.envFingerprint === envFingerprint) {
+      const checks = yield* Effect.forEach(
+        cachedConfig.files,
+        ({ filePath }) => statInfo(filePath),
+        {
+          concurrency: "unbounded",
+        },
+      );
+      if (
+        checks.every(
+          (check, index) => check.stable && check.token === cachedConfig.files[index]!.token,
+        )
+      ) {
+        configStdout = cachedConfig.stdout;
+      }
+    }
+    if (configStdout === undefined) {
       const effectiveConfig = yield* executeGit(
         "GitVcsDriver.readBaseBranchInputsStamp",
         cwd,
-        ["config", "--list", "-z"],
+        ["config", "--list", "--show-origin", "-z"],
         { allowNonZeroExit: true },
       );
       if (effectiveConfig.exitCode !== 0 || effectiveConfig.stdoutTruncated) return null;
-      const statToken = (target: string) =>
-        fileSystem.stat(target).pipe(
-          Effect.map(
-            (info) =>
-              `${Option.getOrElse(info.ino, () => "")}:${info.size}:${Option.match(info.mtime, {
-                onNone: () => "",
-                onSome: (mtime) => mtime.getTime(),
-              })}`,
-          ),
-          Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("-")),
-        );
-      const packedRefsPath = path.join(gitCommonDir, "packed-refs");
-      const [packedToken, reftableToken] = yield* Effect.all(
-        [statToken(packedRefsPath), statToken(path.join(gitCommonDir, "reftable", "tables.list"))],
-        { concurrency: "unbounded" },
-      );
-      let packed = packedRefNames.get(gitCommonDir);
-      if (packed?.token !== packedToken) {
-        const contents =
-          packedToken === "-"
-            ? ""
-            : yield* fileSystem
-                .readFileString(packedRefsPath)
-                .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")));
-        const names = contents
-          .split("\n")
-          .map((line) => line.slice(line.indexOf(" ") + 1))
-          .filter((name) => name.startsWith("refs/heads/") || name.startsWith("refs/remotes/"));
-        packed = {
-          token: packedToken,
-          hash: yield* sha256Hex(names.join("\0")),
-          names: new Set(names),
-        };
-        packedRefNames.set(gitCommonDir, packed);
+      const originFiles = new Set<string>([
+        path.join(gitCommonDir, "config"),
+        path.join(gitCommonDir, "config.worktree"),
+      ]);
+      const normalizedLines: Array<string> = [];
+      let cacheable = true;
+      const parts = effectiveConfig.stdout.split("\0");
+      for (let i = 0; i + 1 < parts.length; i += 2) {
+        const origin = parts[i]!;
+        const entry = parts[i + 1]!;
+        normalizedLines.push(entry);
+        if (origin.startsWith("file:")) {
+          originFiles.add(origin.slice(5));
+        } else if (origin.length > 0) {
+          cacheable = false;
+        }
       }
-      const remotesDirectory = path.join(gitCommonDir, "refs", "remotes");
-      const directories = [path.join(gitCommonDir, "refs", "heads"), remotesDirectory];
-      const looseNames: Array<string> = [];
-      const remoteHeads: Array<string> = [];
-      for (let index = 0; index < directories.length; index++) {
-        const directory = directories[index]!;
-        const entries = yield* fileSystem
-          .readDirectoryEntries(directory)
-          .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed([])));
-        for (const entry of entries.toSorted((a, b) => a.name.localeCompare(b.name))) {
-          const entryPath = path.join(directory, entry.name);
-          if (entry.type === "Directory") {
-            directories.push(entryPath);
-            continue;
-          }
-          const name = path.relative(gitCommonDir, entryPath).split(path.sep).join("/");
-          if (!packed.names.has(name)) looseNames.push(name);
-          // A remote name may contain "/", so its HEAD can sit deeper than refs/remotes/<name>.
-          if (entry.name === "HEAD" && directory.startsWith(remotesDirectory + path.sep)) {
-            remoteHeads.push(entryPath);
+      configStdout = normalizedLines.join("\0");
+      if (cacheable) {
+        const trackedFiles = yield* Effect.forEach(
+          Array.from(originFiles),
+          (filePath) => Effect.map(statInfo(filePath), (info) => ({ filePath, ...info })),
+          { concurrency: "unbounded" },
+        );
+        if (trackedFiles.every((file) => file.stable)) {
+          baseBranchConfigCache.set(gitCommonDir, {
+            stdout: configStdout,
+            envFingerprint,
+            files: trackedFiles.map(({ filePath, token }) => ({ filePath, token })),
+          });
+          if (baseBranchConfigCache.size > 512) {
+            const oldest = baseBranchConfigCache.keys().next().value;
+            if (oldest !== undefined) baseBranchConfigCache.delete(oldest);
           }
         }
       }
-      const remoteHeadTargets = yield* Effect.forEach(
-        remoteHeads,
-        (head) =>
-          fileSystem.readFileString(head).pipe(
-            Effect.map((target) => `${head}=${target}`),
+    }
+
+    const packedRefsPath = path.join(gitCommonDir, "packed-refs");
+    const [packedToken, reftableToken] = yield* Effect.all(
+      [statToken(packedRefsPath), statToken(path.join(gitCommonDir, "reftable", "tables.list"))],
+      { concurrency: "unbounded" },
+    );
+
+    const cachedStamp = baseBranchStampCache.get(gitCommonDir);
+    if (
+      hostPlatform !== "win32" &&
+      cachedStamp !== undefined &&
+      cachedStamp.configStdout === configStdout &&
+      cachedStamp.packedToken === packedToken &&
+      cachedStamp.reftableToken === reftableToken
+    ) {
+      const [dirChecks, headChecks] = yield* Effect.all([
+        Effect.forEach(cachedStamp.dirTokens, ({ dir }) => statInfo(dir), {
+          concurrency: "unbounded",
+        }),
+        Effect.forEach(cachedStamp.remoteHeadTokens, ({ head }) => statInfo(head), {
+          concurrency: "unbounded",
+        }),
+      ]);
+      if (
+        dirChecks.every(
+          (check, index) => check.stable && check.token === cachedStamp.dirTokens[index]!.token,
+        ) &&
+        headChecks.every(
+          (check, index) =>
+            check.stable && check.token === cachedStamp.remoteHeadTokens[index]!.token,
+        )
+      ) {
+        return cachedStamp.stamp;
+      }
+    }
+
+    let packed = packedRefNames.get(gitCommonDir);
+    if (packed?.token !== packedToken) {
+      const contents =
+        packedToken === "-"
+          ? ""
+          : yield* fileSystem
+              .readFileString(packedRefsPath)
+              .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")));
+      const names = contents
+        .split("\n")
+        .map((line) => line.slice(line.indexOf(" ") + 1))
+        .filter((name) => name.startsWith("refs/heads/") || name.startsWith("refs/remotes/"));
+      packed = {
+        token: packedToken,
+        hash: yield* sha256Hex(names.join("\0")),
+        names: new Set(names),
+      };
+      packedRefNames.set(gitCommonDir, packed);
+    }
+    const remotesDirectory = path.join(gitCommonDir, "refs", "remotes");
+    const directories = [path.join(gitCommonDir, "refs", "heads"), remotesDirectory];
+    const looseNames: Array<string> = [];
+    const remoteHeads: Array<string> = [];
+    const dirTokens: Array<{
+      readonly dir: string;
+      readonly token: string;
+      readonly stable: boolean;
+    }> = [];
+    for (let index = 0; index < directories.length; index++) {
+      const directory = directories[index]!;
+      const dirInfo =
+        hostPlatform !== "win32" ? yield* statInfo(directory) : { token: "", stable: false };
+      if (hostPlatform !== "win32") {
+        dirTokens.push({ dir: directory, token: dirInfo.token, stable: dirInfo.stable });
+      }
+      const cachedDir =
+        hostPlatform !== "win32" && dirInfo.stable ? looseRefDirCache.get(directory) : undefined;
+      if (cachedDir !== undefined && cachedDir.token === dirInfo.token) {
+        for (const sub of cachedDir.subdirs) directories.push(sub);
+        for (const name of cachedDir.entries) {
+          if (!packed.names.has(name)) looseNames.push(name);
+        }
+        for (const head of cachedDir.remoteHeads) remoteHeads.push(head);
+        continue;
+      }
+      const entries = yield* fileSystem
+        .readDirectoryEntries(directory)
+        .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed([])));
+      const subdirs: Array<string> = [];
+      const dirEntryNames: Array<string> = [];
+      const dirRemoteHeads: Array<string> = [];
+      for (const entry of entries.toSorted((a, b) => a.name.localeCompare(b.name))) {
+        const entryPath = path.join(directory, entry.name);
+        if (entry.type === "Directory") {
+          directories.push(entryPath);
+          subdirs.push(entryPath);
+          continue;
+        }
+        const name = path.relative(gitCommonDir, entryPath).split(path.sep).join("/");
+        dirEntryNames.push(name);
+        if (!packed.names.has(name)) looseNames.push(name);
+        // A remote name may contain "/", so its HEAD can sit deeper than refs/remotes/<name>.
+        if (entry.name === "HEAD" && directory.startsWith(remotesDirectory + path.sep)) {
+          remoteHeads.push(entryPath);
+          dirRemoteHeads.push(entryPath);
+        }
+      }
+      if (hostPlatform !== "win32" && dirInfo.stable && dirInfo.token !== "-") {
+        looseRefDirCache.set(directory, {
+          token: dirInfo.token,
+          subdirs,
+          entries: dirEntryNames,
+          remoteHeads: dirRemoteHeads,
+        });
+        if (looseRefDirCache.size > 2_048) {
+          const oldest = looseRefDirCache.keys().next().value;
+          if (oldest !== undefined) looseRefDirCache.delete(oldest);
+        }
+      }
+    }
+    const remoteHeadInfo = yield* Effect.forEach(
+      remoteHeads,
+      (head) =>
+        Effect.gen(function* () {
+          const info = yield* statInfo(head);
+          const target = yield* fileSystem.readFileString(head).pipe(
+            Effect.map((content) => `${head}=${content}`),
             Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(`${head}=-`)),
-          ),
-        { concurrency: "unbounded" },
-      );
-      // Hashed: names alone reach ~1 MB in busy repositories, and keys behind a stale stamp
-      // linger in the cache until its capacity evicts them.
-      return yield* sha256Hex(
-        [
-          effectiveConfig.stdout,
-          packed.hash,
-          reftableToken,
-          ...looseNames,
-          ...remoteHeadTargets,
-        ].join("\0"),
-      );
-    },
-  );
+          );
+          return [info, target] as const;
+        }),
+      { concurrency: "unbounded" },
+    );
+    const remoteHeadTargets = remoteHeadInfo.map(([, target]) => target);
+    const stamp = yield* sha256Hex(
+      [configStdout, packed.hash, reftableToken, ...looseNames, ...remoteHeadTargets].join("\0"),
+    );
+    if (
+      hostPlatform !== "win32" &&
+      dirTokens.every((d) => d.stable) &&
+      remoteHeadInfo.every(([info]) => info.stable)
+    ) {
+      baseBranchStampCache.set(gitCommonDir, {
+        configStdout,
+        packedToken,
+        reftableToken,
+        dirTokens: dirTokens.map(({ dir, token }) => ({ dir, token })),
+        remoteHeadTokens: remoteHeads.map((head, index) => ({
+          head,
+          token: remoteHeadInfo[index]![0].token,
+        })),
+        stamp,
+      });
+      if (baseBranchStampCache.size > 512) {
+        const oldest = baseBranchStampCache.keys().next().value;
+        if (oldest !== undefined) baseBranchStampCache.delete(oldest);
+      }
+    }
+    return stamp;
+  });
   const readCurrentBaseBranchInputsStamp = Effect.fnUntraced(function* (cwd: string) {
     const gitCommonDir = (yield* resolveRepositoryPaths(cwd).pipe(Effect.orElseSucceed(() => null)))
       ?.gitCommonDir;
@@ -4433,37 +4624,37 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }),
     },
   );
-  const resolveBaseBranchForNoUpstream = Effect.fn("resolveBaseBranchForNoUpstream.cached")(
-    function* (
-      cwd: string,
-      refName: string,
-      options?: { readonly allowRemoteOfCurrent?: boolean },
-    ) {
-      const key = { cwd: normalizeRepositoryPathsCacheKey(cwd), refName };
-      const allowRemoteOfCurrent = options?.allowRemoteOfCurrent === true;
-      const cacheKey = new BaseBranchCacheKey({ ...key, allowRemoteOfCurrent });
-      const cached = yield* Cache.getOption(baseBranchCache, cacheKey);
-      if (Option.isSome(cached)) {
-        const inputsStamp = yield* readCurrentBaseBranchInputsStamp(cwd);
-        if (inputsStamp !== null && inputsStamp === cached.value.inputsStamp) {
-          return cached.value.base;
-        }
-        yield* Cache.invalidate(baseBranchCache, cacheKey);
+  const resolveBaseBranchForNoUpstream = Effect.fn("resolveBaseBranchForNoUpstream.cached", {
+    attributes: routineSpan,
+  })(function* (
+    cwd: string,
+    refName: string,
+    options?: { readonly allowRemoteOfCurrent?: boolean },
+  ) {
+    const key = { cwd: normalizeRepositoryPathsCacheKey(cwd), refName };
+    const allowRemoteOfCurrent = options?.allowRemoteOfCurrent === true;
+    const cacheKey = new BaseBranchCacheKey({ ...key, allowRemoteOfCurrent });
+    const cached = yield* Cache.getOption(baseBranchCache, cacheKey);
+    if (Option.isSome(cached)) {
+      const inputsStamp = yield* readCurrentBaseBranchInputsStamp(cwd);
+      if (inputsStamp !== null && inputsStamp === cached.value.inputsStamp) {
+        return cached.value.base;
       }
-      const entry = yield* Cache.get(baseBranchCache, cacheKey);
-      // A fallback forced by a failed remote lookup must not outlive the failure.
-      if (entry.degraded || entry.inputsStamp === null) {
-        yield* Cache.invalidate(baseBranchCache, cacheKey);
-      } else if (!entry.dependsOnRemoteOfCurrent) {
-        yield* Cache.set(
-          baseBranchCache,
-          new BaseBranchCacheKey({ ...key, allowRemoteOfCurrent: !allowRemoteOfCurrent }),
-          entry,
-        );
-      }
-      return entry.base;
-    },
-  );
+      yield* Cache.invalidate(baseBranchCache, cacheKey);
+    }
+    const entry = yield* Cache.get(baseBranchCache, cacheKey);
+    // A fallback forced by a failed remote lookup must not outlive the failure.
+    if (entry.degraded || entry.inputsStamp === null) {
+      yield* Cache.invalidate(baseBranchCache, cacheKey);
+    } else if (!entry.dependsOnRemoteOfCurrent) {
+      yield* Cache.set(
+        baseBranchCache,
+        new BaseBranchCacheKey({ ...key, allowRemoteOfCurrent: !allowRemoteOfCurrent }),
+        entry,
+      );
+    }
+    return entry.base;
+  });
 
   const computeAheadCountAgainstBase = Effect.fn("computeAheadCountAgainstBase")(function* (
     cwd: string,

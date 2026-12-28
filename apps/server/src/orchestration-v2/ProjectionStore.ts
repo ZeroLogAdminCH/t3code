@@ -5856,7 +5856,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       );
     });
 
-    const readCanonicalProjection = Effect.fn("ProjectionStore.readCanonicalProjection")(
+    const readCanonicalProjection = Effect.fn("ProjectionStore.readCanonicalProjection", {
+      attributes: routineSpan,
+    })(
       function* (
         threadId: ThreadId,
         window?: ProjectionWindow,
@@ -10769,6 +10771,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       filter,
     ) =>
       sql.withTransaction(readCanonicalProjection(threadId, undefined, fields, filter)).pipe(
+        NodeSqliteClient.readOnly,
         Effect.map(
           (projection) =>
             Object.fromEntries([
@@ -10781,16 +10784,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     const getRunProviderRecords: ProjectionStoreV2Shape["getRunProviderRecords"] = Effect.fn(
       "ProjectionStore.getRunProviderRecords",
+      { attributes: routineSpan },
     )(
       function* (threadId, runId, nodeId) {
-        const controls = yield* getThreadRecords(threadId, ["runs", "nodes"], {
+        const controls = yield* readCanonicalProjection(threadId, undefined, ["runs", "nodes"], {
           runIds: [runId],
           nodeIds: [nodeId],
         });
         const run = controls.runs[0];
         const attemptIds = run?.activeAttemptId == null ? [] : [run.activeAttemptId];
-        const records = yield* getThreadRecords(
+        const records = yield* readCanonicalProjection(
           threadId,
+          undefined,
           ["providerThreads", "providerTurns", "attempts"],
           {
             providerThreadIds: run?.providerThreadId == null ? [] : [run.providerThreadId],
@@ -10799,16 +10804,36 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           },
         );
         const attemptTurnId = records.attempts[0]?.providerTurnId;
-        if (records.providerTurns.length > 0 || attemptTurnId == null)
-          return { ...controls, ...records };
+        if (records.providerTurns.length > 0 || attemptTurnId == null) {
+          return {
+            thread: controls.thread,
+            runs: controls.runs,
+            nodes: controls.nodes,
+            providerThreads: records.providerThreads,
+            providerTurns: records.providerTurns,
+            attempts: records.attempts,
+          };
+        }
         // A steered run's attempt can point at a provider turn that another attempt started.
-        const { providerTurns } = yield* getThreadRecords(threadId, ["providerTurns"], {
-          providerTurnIds: [attemptTurnId],
-        });
-        return { ...controls, ...records, providerTurns };
+        const { providerTurns } = yield* readCanonicalProjection(
+          threadId,
+          undefined,
+          ["providerTurns"],
+          { providerTurnIds: [attemptTurnId] },
+        );
+        return {
+          thread: controls.thread,
+          runs: controls.runs,
+          nodes: controls.nodes,
+          providerThreads: records.providerThreads,
+          providerTurns,
+          attempts: records.attempts,
+        };
       },
       (effect, threadId, _runId, _nodeId) =>
-        sql.withTransaction(effect).pipe(Effect.mapError(controlReadError(threadId))),
+        sql
+          .withTransaction(effect)
+          .pipe(NodeSqliteClient.readOnly, Effect.mapError(controlReadError(threadId))),
     );
 
     const getRunCardRecords: ProjectionStoreV2Shape["getRunCardRecords"] = Effect.fn(
@@ -13833,7 +13858,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       }
     `;
 
-    const shellForkCounts = Effect.fn("ProjectionStore.shellForkCounts")(function* (
+    const shellForkCounts = Effect.fnUntraced(function* (
       forks: ReadonlyArray<ShellForkRow>,
       runs: ReadonlyArray<ShellForkRunRow>,
     ) {
@@ -13866,9 +13891,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       return counts;
     });
 
-    const pendingBackgroundDataByThreadId = Effect.fn(
-      "ProjectionStore.pendingBackgroundDataByThreadId",
-    )(function* (input: {
+    const pendingBackgroundDataByThreadId = Effect.fnUntraced(function* (input: {
       readonly providerThreadRows: ReadonlyArray<PayloadRow & { readonly thread_id: string }>;
       readonly pendingTurnItemRows: ReadonlyArray<ShellPendingTurnItemRow>;
     }) {
@@ -14477,33 +14500,43 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError(shellSnapshotReadError),
       );
 
-    const readShellRows = Effect.fn("ProjectionStore.readShellRows")(function* (
-      threadRows: ReadonlyArray<ShellThreadRow>,
-    ) {
-      if (threadRows.length === 0) return null;
-      const threadIds: Array<ThreadId> = [];
-      const forkIds: Array<ThreadId> = [];
-      const activeRunIds: Array<string> = [];
-      for (const row of threadRows) {
-        const id = ThreadId.make(row.thread_id);
-        threadIds.push(id);
-        if (row.inherits_history === 1) forkIds.push(id);
-        if (row.active_run_id !== null && row.active_run_status === "running") {
-          activeRunIds.push(row.active_run_id);
+    const readShellRows = Effect.fn("ProjectionStore.readShellRows", { attributes: routineSpan })(
+      function* (threadRows: ReadonlyArray<ShellThreadRow>) {
+        if (threadRows.length === 0) return null;
+        const threadIds: Array<ThreadId> = [];
+        const forkIds: Array<ThreadId> = [];
+        const activeRunIds: Array<string> = [];
+        for (const row of threadRows) {
+          const id = ThreadId.make(row.thread_id);
+          threadIds.push(id);
+          if (row.inherits_history === 1) forkIds.push(id);
+          if (row.active_run_id !== null && row.active_run_status === "running") {
+            activeRunIds.push(row.active_run_id);
+          }
         }
-      }
-      const forkRows = forkIds.length === 0 ? [] : yield* selectShellForkRows(forkIds);
-      return {
-        threadRows,
-        forkRows,
-        runRows: forkRows.length === 0 ? [] : yield* selectShellForkRuns(forkRows),
-        shellItemCountRows: yield* selectShellItemCounts(threadIds),
-        providerThreadRows: yield* selectShellProviderThreadRows(threadIds),
-        pendingTurnItemRows: yield* selectShellPendingTurnItemRows(threadIds, activeRunIds),
-      };
-    });
+        const forkRows = forkIds.length === 0 ? [] : yield* selectShellForkRows(forkIds);
+        const [runRows, shellItemCountRows, providerThreadRows, pendingTurnItemRows] =
+          yield* Effect.all(
+            [
+              forkRows.length === 0 ? Effect.succeed([]) : selectShellForkRuns(forkRows),
+              selectShellItemCounts(threadIds),
+              selectShellProviderThreadRows(threadIds),
+              selectShellPendingTurnItemRows(threadIds, activeRunIds),
+            ],
+            { concurrency: "unbounded" },
+          );
+        return {
+          threadRows,
+          forkRows,
+          runRows,
+          shellItemCountRows,
+          providerThreadRows,
+          pendingTurnItemRows,
+        };
+      },
+    );
 
-    const decodeShells = Effect.fn("ProjectionStore.decodeShells")(function* (
+    const decodeShells = Effect.fnUntraced(function* (
       rows: Effect.Success<ReturnType<typeof readShellRows>>,
     ) {
       if (rows === null) return [];

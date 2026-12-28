@@ -727,6 +727,7 @@ class LocalFileSpan implements Tracer.Span {
   private isDroppableRoutine(endTime: bigint, exit: Exit.Exit<unknown, unknown>): boolean {
     return (
       (this.attributes.get("db.system.name") === "sqlite" ||
+        this.name === "sql.transaction" ||
         this.attributes.get(ROUTINE_ATTRIBUTE) === true) &&
       ExitRuntime.isSuccess(exit) &&
       this.events.length === 0 &&
