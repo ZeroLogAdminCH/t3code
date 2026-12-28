@@ -240,11 +240,15 @@ export const make = Effect.gen(function* () {
         run.providerThreadId !== input.providerThreadId
       )
         return;
-      const { providerThreads } = yield* projections.getThreadRecords(
+      const { thread, providerThreads } = yield* projections.getThreadRecords(
         input.threadId,
         ["providerThreads"],
         { providerThreadIds: [input.providerThreadId] },
       );
+      // Delegated children / subagents settle quickly; skip preparing compaction copies that pin
+      // their provider sessions in memory after completion.
+      if (thread?.lineage?.relationshipToParent === "subagent" || thread?.delegatedFrom != null)
+        return;
       const providerThread = providerThreads.find(
         (candidate) => candidate.id === input.providerThreadId,
       );
