@@ -83,6 +83,7 @@ export class OrchestrationEventStore extends Context.Service<
     readonly appendAgentEvents: (input: {
       readonly commandId?: CommandId;
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
+      readonly decoded?: boolean;
     }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, OrchestrationEventStoreError>;
 
     /** Unknown event types fail unless skipUnknownEventTypes logs and drops them; only client replay may opt in. */
@@ -737,7 +738,15 @@ const makeEventStore = Effect.gen(function* () {
           const group = [];
           const prompts = input.events.length > 1 ? new Set<string>() : undefined;
           while (index < input.events.length && group.length < 64) {
-            const insert = yield* prepareInsert(input.events[index]!, input.commandId, prompts);
+            const event = input.events[index]!;
+            const insert = yield* prepareInsert(
+              event,
+              input.commandId,
+              prompts,
+              undefined,
+              false,
+              input.decoded === true && encodesAsDecoded(event),
+            );
             if (insert === undefined) break;
             group.push(insert);
             index++;

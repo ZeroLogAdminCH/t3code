@@ -1077,10 +1077,12 @@ export const layer: Layer.Layer<
                 eventCount: events.length,
                 cause,
               });
+            const allDecoded = events.every((event) => decodedEvents.has(event));
             if (input.writeIfProviderThreadOwner !== undefined) {
               const ownerResult = yield* eventSink
                 .writeIfProviderThreadOwner({
                   guardPendingRequestCancellations,
+                  ...(allDecoded && { decoded: true }),
                   ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
                   ...input.writeIfProviderThreadOwner,
                   events,
@@ -1099,7 +1101,7 @@ export const layer: Layer.Layer<
                       Effect.orDie,
                     ),
                   }),
-                  ...(events.every((event) => decodedEvents.has(event)) && { decoded: true }),
+                  ...(allDecoded && { decoded: true }),
                   guardPendingRequestCancellations,
                   ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
                   ...(input.event.type === "steer.updated" &&
@@ -1116,6 +1118,7 @@ export const layer: Layer.Layer<
             const result = yield* eventSink
               .writeIfRunCurrent({
                 guardPendingRequestCancellations,
+                ...(allDecoded && { decoded: true }),
                 ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
                 threadId: input.threadId,
                 ...input.writeIfRunCurrent,

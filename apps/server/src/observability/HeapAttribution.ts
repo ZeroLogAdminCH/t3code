@@ -124,19 +124,27 @@ export const make = (tracer: Tracer.Tracer, heapUsed?: () => number) =>
       }
     };
 
+    const SKIP_HEAP_SPAN_NAMES = new Set([
+      "sqlite",
+      "sql.transaction",
+      "VcsProjectConfig.resolveKind",
+      "VcsDriverRegistry.detect",
+      "VcsDriverRegistry.resolve",
+      "orchestrationV2.EventSink.write",
+      "EventStoreV2.append",
+      "ProjectionStore.getThread",
+      "ProjectionStore.getThreadRecords",
+      "ProjectionStore.getRun",
+      "ProjectionStore.readCanonicalProjection",
+      "ws.orchestrationV2.projectShellItems",
+    ]);
+
     const wrapped = Tracer.make({
       ...(tracer.context === undefined ? {} : { context: tracer.context }),
       span(options) {
         const span = tracer.span(options);
-        // Skip per-span heap bookkeeping for ultra-hot SQLite and VCS cache micro-spans in production.
-        if (
-          heapUsed === undefined &&
-          (options.name === "sqlite" ||
-            options.name === "sql.transaction" ||
-            options.name === "VcsProjectConfig.resolveKind" ||
-            options.name === "VcsDriverRegistry.detect" ||
-            options.name === "VcsDriverRegistry.resolve")
-        ) {
+        // Skip per-span heap bookkeeping for ultra-hot SQLite, projection, and VCS cache micro-spans in production.
+        if (heapUsed === undefined && SKIP_HEAP_SPAN_NAMES.has(options.name)) {
           return span;
         }
         const startHeap = readForSpan();

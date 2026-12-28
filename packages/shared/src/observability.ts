@@ -664,47 +664,98 @@ export function isDroppableRoutineOtlpRecord(record: OtlpTraceRecord): boolean {
   );
 }
 
+const HEX_BYTES = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+const SPAN_RANDOM_POOL = new Uint8Array(4096);
+let spanRandomOffset = SPAN_RANDOM_POOL.length;
+let routineSampleCounter = 0;
+
+function randomHexBytes(byteLength: number): string {
+  if (spanRandomOffset + byteLength > SPAN_RANDOM_POOL.length) {
+    globalThis.crypto.getRandomValues(SPAN_RANDOM_POOL);
+    spanRandomOffset = 0;
+  }
+  let out = "";
+  for (let i = 0; i < byteLength; i++) {
+    out += HEX_BYTES[SPAN_RANDOM_POOL[spanRandomOffset++]!]!;
+  }
+  return out;
+}
+
+const EMPTY_EVENTS: Array<[name: string, startTime: bigint, attributes: Record<string, unknown>]> =
+  [];
+const EMPTY_LINKS: Array<Tracer.SpanLink> = [];
+const EMPTY_ATTRIBUTES: Map<string, unknown> = new Map();
+
 class LocalFileSpan implements Tracer.Span {
   readonly _tag = "Span";
   readonly name: string;
-  readonly spanId: string;
-  readonly traceId: string;
   readonly parent: Option.Option<Tracer.AnySpan>;
   readonly annotations: Tracer.Span["annotations"];
-  readonly links: Array<Tracer.SpanLink>;
   readonly sampled: boolean;
   readonly kind: Tracer.SpanKind;
 
   status: Tracer.SpanStatus;
-  attributes: Map<string, unknown>;
-  events: Array<[name: string, startTime: bigint, attributes: Record<string, unknown>]>;
-  private readonly delegate: Tracer.Span;
+  private _spanId: string | undefined;
+  private _traceId: string | undefined;
+  private _attributes: Map<string, unknown> | undefined;
+  private _events:
+    | Array<[name: string, startTime: bigint, attributes: Record<string, unknown>]>
+    | undefined;
+  private _links: Array<Tracer.SpanLink> | undefined;
+  private isRoutine: boolean;
+  private readonly delegate: Tracer.Span | undefined;
   private readonly sampleRoutineSpans: boolean;
   private readonly push: (record: EffectTraceRecord) => void;
 
   constructor(
     options: Parameters<Tracer.Tracer["span"]>[0],
-    delegate: Tracer.Span,
+    delegate: Tracer.Span | undefined,
     push: (record: EffectTraceRecord) => void,
     sampleRoutineSpans: boolean,
   ) {
     this.delegate = delegate;
     this.sampleRoutineSpans = sampleRoutineSpans;
     this.push = push;
-    this.name = delegate.name;
-    this.spanId = delegate.spanId;
-    this.traceId = delegate.traceId;
+    this.name = delegate !== undefined ? delegate.name : options.name;
     this.parent = options.parent;
     this.annotations = options.annotations;
-    this.links = [...options.links];
-    this.sampled = delegate.sampled;
-    this.kind = delegate.kind;
+    this._links = options.links.length > 0 ? [...options.links] : undefined;
+    this.sampled = delegate !== undefined ? delegate.sampled : options.sampled;
+    this.kind = delegate !== undefined ? delegate.kind : options.kind;
+    this.isRoutine = this.name === "sql.transaction";
     this.status = {
       _tag: "Started",
       startTime: options.startTime,
     };
-    this.attributes = new Map();
-    this.events = [];
+  }
+
+  get spanId(): string {
+    if (this._spanId === undefined) {
+      this._spanId = this.delegate !== undefined ? this.delegate.spanId : randomHexBytes(8);
+    }
+    return this._spanId;
+  }
+
+  get traceId(): string {
+    if (this._traceId === undefined) {
+      this._traceId =
+        this.delegate !== undefined
+          ? this.delegate.traceId
+          : (Option.getOrUndefined(this.parent)?.traceId ?? randomHexBytes(16));
+    }
+    return this._traceId;
+  }
+
+  get attributes(): Map<string, unknown> {
+    return (this._attributes ??= new Map());
+  }
+
+  get events(): Array<[name: string, startTime: bigint, attributes: Record<string, unknown>]> {
+    return (this._events ??= []);
+  }
+
+  get links(): Array<Tracer.SpanLink> {
+    return (this._links ??= []);
   }
 
   end(endTime: bigint, exit: Exit.Exit<unknown, unknown>): void {
@@ -716,24 +767,42 @@ class LocalFileSpan implements Tracer.Span {
       endTime,
       exit: traceExit,
     };
-    this.delegate.end(endTime, redactExitCredentials(traceExit));
+    if (this.delegate !== undefined) {
+      this.delegate.end(endTime, redactExitCredentials(traceExit));
+    }
 
     if (this.sampled && !(this.sampleRoutineSpans && this.isDroppableRoutine(endTime, traceExit))) {
-      this.push(spanToTraceRecord(this));
+      this.push(
+        spanToTraceRecord({
+          name: this.name,
+          traceId: this.traceId,
+          spanId: this.spanId,
+          parent: this.parent,
+          sampled: this.sampled,
+          kind: this.kind,
+          status: this.status,
+          attributes: this._attributes ?? EMPTY_ATTRIBUTES,
+          events: this._events ?? EMPTY_EVENTS,
+          links: this._links ?? EMPTY_LINKS,
+        }),
+      );
     }
   }
 
   // Keyed per span: background fibers share the boot trace, and recurring ticks reuse one parent span.
   private isDroppableRoutine(endTime: bigint, exit: Exit.Exit<unknown, unknown>): boolean {
-    return (
-      (this.attributes.get("db.system.name") === "sqlite" ||
-        this.name === "sql.transaction" ||
-        this.attributes.get(ROUTINE_ATTRIBUTE) === true) &&
-      ExitRuntime.isSuccess(exit) &&
-      this.events.length === 0 &&
-      endTime - this.status.startTime < SLOW_ROUTINE_SPAN_NANOS &&
-      !keepRoutineSample(this.spanId)
-    );
+    if (
+      !this.isRoutine ||
+      !ExitRuntime.isSuccess(exit) ||
+      (this._events !== undefined && this._events.length > 0) ||
+      endTime - this.status.startTime >= SLOW_ROUTINE_SPAN_NANOS
+    ) {
+      return false;
+    }
+    if (this.delegate !== undefined || this._spanId !== undefined) {
+      return !keepRoutineSample(this.spanId);
+    }
+    return (++routineSampleCounter & 0xff) !== 0;
   }
 
   attribute(key: string, value: unknown): void {
@@ -741,8 +810,15 @@ class LocalFileSpan implements Tracer.Span {
       (key === "url.full" || key === "url.query") && typeof value === "string"
         ? redactUrlCredentials(value)
         : value;
-    this.attributes.set(key, recorded);
-    this.delegate.attribute(key, recorded);
+    if (
+      !this.isRoutine &&
+      ((key === "db.system.name" && recorded === "sqlite") ||
+        (key === ROUTINE_ATTRIBUTE && recorded === true))
+    ) {
+      this.isRoutine = true;
+    }
+    (this._attributes ??= new Map()).set(key, recorded);
+    this.delegate?.attribute(key, recorded);
   }
 
   event(name: string, startTime: bigint, attributes?: Record<string, unknown>): void {
@@ -751,13 +827,14 @@ class LocalFileSpan implements Tracer.Span {
       typeof cause === "string"
         ? { ...attributes, "effect.cause": redactUrlCredentials(cause) }
         : (attributes ?? {});
-    this.events.push([name, startTime, nextAttributes]);
-    this.delegate.event(name, startTime, nextAttributes);
+    (this._events ??= []).push([name, startTime, nextAttributes]);
+    this.delegate?.event(name, startTime, nextAttributes);
   }
 
   addLinks(links: ReadonlyArray<Tracer.SpanLink>): void {
-    this.links.push(...links);
-    this.delegate.addLinks(links);
+    if (links.length === 0) return;
+    (this._links ??= []).push(...links);
+    this.delegate?.addLinks(links);
   }
 }
 
@@ -774,22 +851,18 @@ export const makeLocalFileTracer = Effect.fn("makeLocalFileTracer")(function* (
       ...(options.onFlush ? { onFlush: options.onFlush } : {}),
     }));
 
-  const delegate =
-    options.delegate ??
-    Tracer.make({
-      span: (spanOptions) => new Tracer.NativeSpan(spanOptions),
-    });
+  const delegate = options.delegate;
 
   return Tracer.make({
     span(spanOptions) {
       return new LocalFileSpan(
         spanOptions,
-        delegate.span(spanOptions),
+        delegate?.span(spanOptions),
         sink.push,
         options.sampleRoutineSpans === true,
       );
     },
-    ...(delegate.context ? { context: delegate.context } : {}),
+    ...(delegate?.context ? { context: delegate.context } : {}),
   });
 });
 

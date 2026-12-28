@@ -138,13 +138,19 @@ const gitConfigEntriesEnv = (
   const isWin = platform === "win32";
   let countKey: string | undefined;
   let extraCountKeys: string[] | undefined;
-  for (const name in env) {
-    if (isWin ? name.toUpperCase() === "GIT_CONFIG_COUNT" : name === "GIT_CONFIG_COUNT") {
-      if (countKey !== undefined) {
-        extraCountKeys ??= [countKey];
-        extraCountKeys.push(name);
+  if (!isWin) {
+    if (Object.hasOwn(env, "GIT_CONFIG_COUNT")) {
+      countKey = "GIT_CONFIG_COUNT";
+    }
+  } else {
+    for (const name in env) {
+      if (name.toUpperCase() === "GIT_CONFIG_COUNT") {
+        if (countKey !== undefined) {
+          extraCountKeys ??= [countKey];
+          extraCountKeys.push(name);
+        }
+        countKey = name;
       }
-      countKey = name;
     }
   }
   const resolvedCountKey = countKey ?? "GIT_CONFIG_COUNT";
@@ -237,10 +243,17 @@ export const unsetInheritedRepositoryEnv = (
   inherited: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
 ): NodeJS.ProcessEnv => {
-  const isWin = platform === "win32";
   const result: NodeJS.ProcessEnv = {};
+  if (platform !== "win32") {
+    for (const name of REPOSITORY_SELECTORS) {
+      if (Object.hasOwn(inherited, name)) {
+        result[name] = undefined;
+      }
+    }
+    return result;
+  }
   for (const name in inherited) {
-    if (REPOSITORY_SELECTORS.has(isWin ? name.toUpperCase() : name)) {
+    if (REPOSITORY_SELECTORS.has(name.toUpperCase())) {
       result[name] = undefined;
     }
   }

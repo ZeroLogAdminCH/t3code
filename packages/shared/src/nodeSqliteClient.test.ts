@@ -235,7 +235,8 @@ it.effect("coalesces savepoints with queries and preserves nested rollback", () 
       yield* sql.withTransaction(
         Effect.forEach(Array.from({ length: 53 }), () => sql.withTransaction(Effect.void)),
       );
-      assert.equal(messages.mock.calls.length, 2);
+      // Empty transactions elide deferred BEGIN, nested savepoints, and COMMIT without worker IPC.
+      assert.equal(messages.mock.calls.length, 0);
 
       yield* sql.withTransaction(
         Effect.gen(function* () {

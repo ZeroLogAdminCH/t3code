@@ -321,6 +321,8 @@ parentPort.on("message", (request) => {
     if (request.atomic) {
       db.exec("BEGIN IMMEDIATE");
       atomic = true;
+    } else if (request.begin) {
+      db.exec(request.begin);
     }
     for (const savepoint of savepoints) db.exec(savepoint);
     const canceled = () => workerData.readOnly && Atomics.load(signal, signalOffset + 1);
@@ -663,7 +665,8 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         signalBuffer,
       },
     });
-    // Materialize nested savepoints and deferred releases with the next statement; empty jobs need no worker round trip.
+    // Materialize deferred BEGIN, nested savepoints, and deferred releases with the next statement; empty transactions need no worker round trip.
+    let pendingBegin: string | undefined;
     const pendingSavepoints: string[] = [];
     let inTransaction = false;
     let announce: (startup: WorkerStartup) => void = () => {};
@@ -695,6 +698,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
     const stop = (message: string) => {
       stoppedMessage = message;
       inTransaction = false;
+      pendingBegin = undefined;
       pendingSavepoints.length = 0;
       announce({ type: "unavailable", message });
       if (current?.worker === worker) current = undefined;
@@ -819,6 +823,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             ...input,
             cached,
             ...(signalSlot !== undefined ? { signalSlot } : { received: signal }),
+            ...(pendingBegin !== undefined ? { begin: pendingBegin } : {}),
             savepoints: pendingSavepoints.length === 0 ? [] : [...pendingSavepoints],
           };
           try {
@@ -830,7 +835,8 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             if (pending.size === 0) worker.unref();
             throw error;
           }
-          // An unsent savepoint must stay queued, or its rollback would target an older sibling's.
+          // An unsent BEGIN or savepoint must stay queued if postMessage threw.
+          pendingBegin = undefined;
           pendingSavepoints.length = 0;
           if (options.role === "writer") return;
           return Effect.sync(() => {
@@ -891,6 +897,14 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         // Read snapshots need deferred BEGIN; readonly connections reject IMMEDIATE and EXCLUSIVE.
         const statement = readOnly && /^\s*BEGIN\b/i.test(sql) ? "BEGIN" : sql;
         const effect = Effect.suspend(() => {
+          if (
+            /^\s*BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?\s*$/i.test(statement) &&
+            !inTransaction
+          ) {
+            pendingBegin = statement;
+            inTransaction = true;
+            return Effect.succeed([]);
+          }
           if (!readOnly && /^SAVEPOINT effect_sql_\d+$/.test(statement)) {
             pendingSavepoints.push(statement);
             return Effect.succeed([]);
@@ -918,8 +932,13 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             }
           }
           if (statement === "COMMIT" || statement === "ROLLBACK") {
+            const hadPendingBegin = pendingBegin !== undefined;
+            pendingBegin = undefined;
             pendingSavepoints.length = 0;
             inTransaction = false;
+            if (hadPendingBegin) {
+              return Effect.succeed([]);
+            }
           } else if (!readOnly && /^\s*BEGIN\b/i.test(statement)) {
             inTransaction = true;
           }

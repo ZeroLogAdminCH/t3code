@@ -994,6 +994,7 @@ export interface ProjectionStoreV2Shape {
     event: OrchestrationV2DomainEvent,
     payloadJson: string,
     ordinal?: Statement.Fragment,
+    options?: { readonly deferThreadTouch?: boolean },
   ) => Effect.Effect<ReadonlyArray<Statement.Statement<unknown>>, ProjectionStoreV2Error>;
   readonly applyStoredEvents: (
     events: ReadonlyArray<OrchestrationV2StoredEvent>,
@@ -1501,6 +1502,8 @@ const recordProjectedSequence = Effect.fnUntraced(function* (
 
 // All inserts in a progress group can be no-ops when tools repeat the same state.
 export const finishProgress = (sql: SqlClient.SqlClient) => recordProjectedSequence(sql);
+export const touchThread = (sql: SqlClient.SqlClient, threadId: ThreadId, updatedAt: string) =>
+  threadTouch(sql, threadId, updatedAt);
 
 // The enclosing provider transaction owns the span and publishes only after these writes commit.
 export const finishProviderBatch = Effect.fnUntraced(function* (
@@ -2023,9 +2026,6 @@ const matchesNothing = (...filters: ReadonlyArray<ReadonlyArray<unknown> | undef
 const encodeThreadPayload = Schema.encodeEffect(
   Schema.fromJsonString(OrchestrationV2AppThreadJsonSchema),
 );
-const encodeThreadUpdatedAt = Schema.encodeEffect(
-  OrchestrationV2AppThreadJsonSchema.fields.updatedAt,
-);
 const encodeRunPayload = Schema.encodeEffect(Schema.fromJsonString(OrchestrationV2RunJsonSchema));
 const encodeRestartCancelledBackgroundWork = Schema.encodeEffect(
   Schema.fromJsonString(OrchestrationV2RunJsonSchema.fields.restartCancelledBackgroundWork),
@@ -2063,8 +2063,6 @@ const encodePlanPayload = Schema.encodeEffect(
 export const encodeTurnItemPayload = Schema.encodeEffect(
   Schema.fromJsonString(OrchestrationV2TurnItemJsonSchema),
 );
-// The codec every *Json payload schema uses for timestamps, so index columns match payload_json.
-const encodePayloadTimestamp = Schema.encodeEffect(Schema.DateTimeUtcFromString);
 const encodeCheckpointScopePayload = Schema.encodeEffect(
   Schema.fromJsonString(OrchestrationV2CheckpointScopeJsonSchema),
 );
@@ -3517,10 +3515,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       pending?: Array<Statement.Statement<unknown>>,
       ordinal?: Statement.Fragment,
       encoded?: string,
+      deferThreadTouch?: boolean,
     ) => Effect.Effect<void, ProjectionStoreV2Error> =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(
-        function* (event, pending, ordinal, encoded) {
+        function* (event, pending, ordinal, encoded, deferThreadTouch = false) {
           const writes = pending ?? [];
           for (const [key, cached] of timelineIndexes) {
             if (cached.index.threadIds.includes(event.threadId)) timelineIndexes.delete(key);
@@ -3845,7 +3844,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               // An unchanged tool node inserts no event. Its projection and the thread touch must
               // both leave the prior row alone, so the touch goes first and carries changes() on.
               if (encoded !== undefined && event.cleanup !== true) {
-                const updatedAt = yield* encodeThreadUpdatedAt(event.occurredAt);
+                const updatedAt = isoTimestamp(event.occurredAt);
                 writes.push(sql`${threadTouch(sql, event.threadId, updatedAt)} AND changes() > 0`);
               }
               // As for messages, changes() must see the guarded upsert immediately before it.
@@ -4216,8 +4215,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             }
             case "message.updated": {
               const payloadJson = encoded ?? (yield* encodeMessagePayload(event.payload));
-              const createdAt = yield* encodePayloadTimestamp(event.payload.createdAt);
-              const updatedAt = yield* encodePayloadTimestamp(event.payload.updatedAt);
+              const createdAt = isoTimestamp(event.payload.createdAt);
+              const updatedAt = isoTimestamp(event.payload.updatedAt);
               const payload = encoded === undefined ? payloadJson : insertedPayload;
               const searchText = event.payload.streaming
                 ? null
@@ -4322,7 +4321,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             }
             case "turn-item.updated": {
               const payloadJson = encoded ?? (yield* encodeTurnItemPayload(event.payload));
-              const updatedAt = yield* encodePayloadTimestamp(event.payload.updatedAt);
+              const updatedAt = isoTimestamp(event.payload.updatedAt);
               const payload = encoded === undefined ? payloadJson : insertedPayload;
               const insert = sql`
               INSERT INTO orchestration_v2_projection_turn_items (
@@ -4598,7 +4597,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           }
 
           if (
-            // A node written as progress touches its thread above.
+            // A node written as progress touches its thread above; grouped progress batches touch once per thread.
+            !deferThreadTouch &&
             (encoded === undefined || event.type !== "node.updated") &&
             event.cleanup !== true &&
             event.type !== "thread.created" &&
@@ -4632,7 +4632,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             event.type !== "provider-session.updated" &&
             event.type !== "provider-session.detached"
           ) {
-            const updatedAt = yield* encodeThreadUpdatedAt(event.occurredAt);
+            const updatedAt = isoTimestamp(event.occurredAt);
             if (batch !== undefined) batch.threadTouches.set(event.threadId, updatedAt);
             else writes.push(threadTouch(sql, event.threadId, updatedAt));
           }
@@ -15431,9 +15431,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     return {
       apply: (event) => apply(event),
-      prepareProgress: Effect.fnUntraced(function* (event, payloadJson, ordinal) {
+      prepareProgress: Effect.fnUntraced(function* (event, payloadJson, ordinal, options) {
         const writes: Array<Statement.Statement<unknown>> = [];
-        yield* apply(event, writes, ordinal, payloadJson);
+        yield* apply(event, writes, ordinal, payloadJson, options?.deferThreadTouch === true);
         return writes;
       }),
       applyStoredEvents,
