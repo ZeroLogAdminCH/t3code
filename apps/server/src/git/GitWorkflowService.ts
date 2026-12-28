@@ -1,3 +1,8 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Fast direct .git/HEAD read avoids spawning git symbolic-ref on every turn.
+import * as NodeFSP from "node:fs/promises";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Resolve relative gitdir pointers inside linked worktree .git files.
+import * as NodePath from "node:path";
+
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -34,6 +39,51 @@ import * as GitManager from "./GitManager.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import { withGitActionLease, withGitCheckoutLease } from "../workspace/workspaceLease.ts";
+
+const DETACHED_HEAD_OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+
+/**
+ * Fast-path reading `.git/HEAD` directly for standard files-backend repos and linked worktrees.
+ * Returns `undefined` for reftables (`.invalid`), non-branch symbolic refs, bare repos, or mocked
+ * paths so the caller falls back to `git symbolic-ref --quiet HEAD`.
+ */
+async function readFastGitHeadBranch(rootPath: string): Promise<string | null | undefined> {
+  try {
+    const dotGit = NodePath.join(rootPath, ".git");
+    const stat = await NodeFSP.stat(dotGit);
+    let gitDir: string;
+    if (stat.isDirectory()) {
+      gitDir = dotGit;
+    } else if (stat.isFile()) {
+      const pointer = (await NodeFSP.readFile(dotGit, "utf8")).trim();
+      if (!pointer.startsWith("gitdir:")) return undefined;
+      const target = pointer.slice("gitdir:".length).trim();
+      if (target.length === 0) return undefined;
+      gitDir = NodePath.resolve(rootPath, target);
+    } else {
+      return undefined;
+    }
+    const headRaw = await NodeFSP.readFile(NodePath.join(gitDir, "HEAD"), "utf8");
+    const head = trimAsciiWhitespace(headRaw);
+    if (head.startsWith("ref: refs/heads/")) {
+      const branch = head.slice("ref: refs/heads/".length);
+      if (
+        branch.length === 0 ||
+        branch === ".invalid" ||
+        branch.includes("\n") ||
+        branch.includes("\r") ||
+        branch.includes("\0")
+      ) {
+        return undefined;
+      }
+      return branch;
+    }
+    if (DETACHED_HEAD_OID.test(head)) return null;
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export interface GitWorkflowCheckoutOptions {
   /** Runs inside the checkout lease before changing HEAD. */
@@ -405,8 +455,27 @@ const makeWithGitManager = Effect.fn("GitWorkflowService.makeWithGitManager")(fu
       );
     }),
     currentBranch: Effect.fn("GitWorkflowService.currentBranch")(function* (cwd) {
-      if (!(yield* detectGitRepositoryForStatus("GitWorkflowService.currentBranch", cwd))) {
+      const handle = yield* registry.detect({ cwd }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new GitManagerError({
+              operation: "GitWorkflowService.currentBranch",
+              cwd,
+              detail: "Failed to detect a VCS repository for this Git workflow.",
+              cause,
+            }),
+        ),
+      );
+      if (!handle) {
         return null;
+      }
+      if (handle.kind === "git") {
+        const fastBranch = yield* Effect.promise(() =>
+          readFastGitHeadBranch(handle.repository.rootPath),
+        );
+        if (fastBranch !== undefined) {
+          return fastBranch;
+        }
       }
       const result = yield* git.execute({
         operation: "GitWorkflowService.currentBranch",
