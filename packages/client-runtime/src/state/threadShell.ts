@@ -16,7 +16,7 @@ import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { sameData, sameDataIgnoring } from "./sameData.ts";
-import { getShellArrayReplacementIndex } from "./shellReducer.ts";
+import { getShellArrayReplacementIndices } from "./shellReducer.ts";
 
 import type { EnvironmentThreadShell, PendingSubagentRequest } from "./models.ts";
 import {
@@ -670,20 +670,42 @@ export function createEnvironmentThreadShellAtoms(input: {
     return next;
   }).pipe(Atom.withLabel("environment-remote-work"));
 
-  const environmentThreadIndexAtom = Atom.family((environmentId: EnvironmentId) =>
-    Atom.make((get): ReadonlyMap<ThreadId, OrchestrationV2ThreadShell> => {
+  const environmentThreadIndexAtom = Atom.family((environmentId: EnvironmentId) => {
+    let previousThreads: ReadonlyArray<OrchestrationV2ThreadShell> | undefined;
+    let previousIndex: ReadonlyMap<ThreadId, OrchestrationV2ThreadShell> = EMPTY_THREAD_INDEX;
+    return Atom.make((get): ReadonlyMap<ThreadId, OrchestrationV2ThreadShell> => {
       const threads = get(environmentThreadsAtom(environmentId));
       if (threads.length === 0) {
+        previousThreads = threads;
+        previousIndex = EMPTY_THREAD_INDEX;
         return EMPTY_THREAD_INDEX;
+      }
+      if (previousThreads !== undefined && previousIndex.size === threads.length) {
+        const replacedIndices = getShellArrayReplacementIndices(previousThreads, threads);
+        if (
+          replacedIndices !== undefined &&
+          replacedIndices.every((idx) => previousThreads![idx]?.id === threads[idx]?.id)
+        ) {
+          const next = new Map(previousIndex);
+          for (const idx of replacedIndices) {
+            const thread = threads[idx]!;
+            next.set(thread.id, thread);
+          }
+          previousThreads = threads;
+          previousIndex = next;
+          return next;
+        }
       }
       const index = new Map<ThreadId, OrchestrationV2ThreadShell>();
       for (let i = 0; i < threads.length; i += 1) {
         const thread = threads[i]!;
         index.set(thread.id, thread);
       }
+      previousThreads = threads;
+      previousIndex = index;
       return index;
-    }).pipe(Atom.withLabel(`environment-thread-index:${environmentId}`)),
-  );
+    }).pipe(Atom.withLabel(`environment-thread-index:${environmentId}`));
+  });
 
   // Side chats by parent, built once per change for every parent's row. Without side chats
   // it stays the same empty map, so those rows do no work.
@@ -696,11 +718,14 @@ export function createEnvironmentThreadShellAtoms(input: {
     return Atom.make((get) => {
       const threads = get(environmentThreadsAtom(environmentId));
       if (previousThreads !== undefined) {
-        const replacedIndex = getShellArrayReplacementIndex(previousThreads, threads);
+        const replacedIndices = getShellArrayReplacementIndices(previousThreads, threads);
         if (
-          replacedIndex !== undefined &&
-          previousThreads[replacedIndex]?.lineage.sideChat !== true &&
-          threads[replacedIndex]?.lineage.sideChat !== true
+          replacedIndices !== undefined &&
+          replacedIndices.every(
+            (idx) =>
+              previousThreads![idx]?.lineage.sideChat !== true &&
+              threads[idx]?.lineage.sideChat !== true,
+          )
         ) {
           previousThreads = threads;
           return previous;
@@ -858,10 +883,10 @@ export function createEnvironmentThreadShellAtoms(input: {
     return Atom.make((get) => {
       const threads = get(environmentThreadsAtom(environmentId));
       if (previousThreads !== undefined) {
-        const replacedIndex = getShellArrayReplacementIndex(previousThreads, threads);
+        const replacedIndices = getShellArrayReplacementIndices(previousThreads, threads);
         if (
-          replacedIndex !== undefined &&
-          previousThreads[replacedIndex]?.id === threads[replacedIndex]?.id
+          replacedIndices !== undefined &&
+          replacedIndices.every((idx) => previousThreads![idx]?.id === threads[idx]?.id)
         ) {
           previousThreads = threads;
           return previous;
@@ -892,11 +917,14 @@ export function createEnvironmentThreadShellAtoms(input: {
     return Atom.make((get) => {
       const threads = get(environmentThreadsAtom(environmentId));
       if (previousThreads !== undefined) {
-        const replacedIndex = getShellArrayReplacementIndex(previousThreads, threads);
+        const replacedIndices = getShellArrayReplacementIndices(previousThreads, threads);
         if (
-          replacedIndex !== undefined &&
-          previousThreads[replacedIndex]?.id === threads[replacedIndex]?.id &&
-          previousThreads[replacedIndex]?.projectId === threads[replacedIndex]?.projectId
+          replacedIndices !== undefined &&
+          replacedIndices.every(
+            (idx) =>
+              previousThreads![idx]?.id === threads[idx]?.id &&
+              previousThreads![idx]?.projectId === threads[idx]?.projectId,
+          )
         ) {
           previousThreads = threads;
           return previous;

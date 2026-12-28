@@ -63,7 +63,9 @@ function hostedBrowserSessions(
 
 function startAnnotationThemeSync(preview: DesktopPreviewBridge): () => void {
   let lastSerializedTheme = "";
+  let scheduledFrameId: number | null = null;
   const syncTheme = () => {
+    scheduledFrameId = null;
     const theme = readPreviewAnnotationTheme();
     const serializedTheme = JSON.stringify(theme);
     if (serializedTheme === lastSerializedTheme) return;
@@ -72,21 +74,47 @@ function startAnnotationThemeSync(preview: DesktopPreviewBridge): () => void {
       lastSerializedTheme = "";
     });
   };
+  const scheduleSyncTheme = () => {
+    if (scheduledFrameId !== null) return;
+    scheduledFrameId = window.requestAnimationFrame(syncTheme);
+  };
+  const isStyleNode = (node: Node): boolean =>
+    node instanceof HTMLElement && (node.tagName === "STYLE" || node.tagName === "LINK");
+  const hasStyleMutation = (records: ReadonlyArray<MutationRecord>): boolean => {
+    for (const record of records) {
+      if (record.type === "characterData") {
+        if (record.target.parentNode && isStyleNode(record.target.parentNode)) return true;
+        continue;
+      }
+      if (record.type === "childList") {
+        if (isStyleNode(record.target)) return true;
+        for (const node of record.addedNodes) {
+          if (isStyleNode(node)) return true;
+        }
+        for (const node of record.removedNodes) {
+          if (isStyleNode(node)) return true;
+        }
+      }
+    }
+    return false;
+  };
   // App services start before the first paint, when the theme styles may not be applied yet.
-  const frameId = window.requestAnimationFrame(syncTheme);
-  const observer = new MutationObserver(syncTheme);
+  scheduleSyncTheme();
+  const observer = new MutationObserver(scheduleSyncTheme);
   observer.observe(document.documentElement, {
     attributes: true,
     attributeFilter: ["class", "style"],
   });
-  const headObserver = new MutationObserver(syncTheme);
+  const headObserver = new MutationObserver((records) => {
+    if (hasStyleMutation(records)) scheduleSyncTheme();
+  });
   headObserver.observe(document.head, {
     childList: true,
     subtree: true,
     characterData: true,
   });
   return () => {
-    window.cancelAnimationFrame(frameId);
+    if (scheduledFrameId !== null) window.cancelAnimationFrame(scheduledFrameId);
     observer.disconnect();
     headObserver.disconnect();
   };

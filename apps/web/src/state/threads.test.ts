@@ -427,4 +427,32 @@ describe("createRunningThreadKeepAliveAtom", () => {
       requestId: "req-input",
     });
   });
+
+  it("excludes subagent threads and caps local keep-alive streams to the most recently updated threads", () => {
+    const h = makeHarness();
+    const subagent: OrchestrationV2ThreadShell = {
+      ...fullShell("sub-1", "running"),
+      lineage: {
+        rootThreadId: ThreadId.make("t-1"),
+        parentThreadId: ThreadId.make("t-1"),
+        relationshipToParent: "subagent",
+      },
+      updatedAt: DateTime.add(NOW, { minutes: 100 }),
+    };
+    const running = Array.from({ length: 12 }, (_, idx) => ({
+      ...fullShell(`t-${String(idx).padStart(2, "0")}`, "running"),
+      updatedAt: DateTime.add(NOW, { minutes: idx }),
+    }));
+    h.registry.set(h.threads(LOCAL), [subagent, ...running]);
+    expect(h.openStreams()).toEqual([
+      "local:t-04",
+      "local:t-05",
+      "local:t-06",
+      "local:t-07",
+      "local:t-08",
+      "local:t-09",
+      "local:t-10",
+      "local:t-11",
+    ]);
+  });
 });
