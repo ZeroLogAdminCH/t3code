@@ -62,6 +62,7 @@ export const McpStdioTransport = Schema.Struct({
   command: TrimmedNonEmptyString,
   args: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   env: Schema.Array(McpServerVariable).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  shared: Schema.optionalKey(Schema.Union([Schema.Boolean, Schema.Literal("global")])),
 });
 export type McpStdioTransport = typeof McpStdioTransport.Type;
 

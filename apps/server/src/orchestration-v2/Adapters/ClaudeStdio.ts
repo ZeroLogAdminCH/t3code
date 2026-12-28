@@ -15,8 +15,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
-import { openCatalogRoute } from "../../mcp/StdioCatalog.ts";
+import { digest, lastingVariables, openCatalogRoute } from "../../mcp/StdioCatalog.ts";
 import { connectStdio, StdioRoutes } from "../../mcp/StdioMcp.ts";
+
+const CLAUDE_STDIO_IDLE_REST_MS = 120_000;
 import * as LaunchedChild from "../../process/launchedChild.ts";
 import * as SpawnWorker from "../../process/SpawnWorker.ts";
 import { claudeLocalSettingsDirectory } from "../../provider/Drivers/ClaudeHome.ts";
@@ -204,56 +206,75 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
       const command = yield* resolveSpawnCommand(transport.command, transport.args, {
         env: environment,
       });
-      const connect = (push: Parameters<typeof connectStdio>[1]) => {
-        const child =
-          platform === "win32"
-            ? SpawnWorker.spawnPiped(command.command, command.args, {
-                cwd,
-                env: environment,
-                shell: command.shell,
-                windowsHide: true,
-              })
-            : (input.spawn ?? LaunchedChild.spawnNative)(
-                unit ? "/bin/sh" : command.command,
-                unit
-                  ? [
-                      "-c",
-                      joinScope,
-                      "t3-mcp",
-                      String(input.pid()),
-                      unit,
-                      command.command,
-                      ...command.args,
-                    ]
-                  : command.args,
-                {
+      const connectWith =
+        (childEnv: NodeJS.ProcessEnv, childUnit: string | undefined) =>
+        (push: Parameters<typeof connectStdio>[1]) => {
+          const child =
+            platform === "win32"
+              ? SpawnWorker.spawnPiped(command.command, command.args, {
                   cwd,
-                  env: environment,
-                  detached: true,
-                  stdio: ["pipe", "pipe", unit ? "pipe" : "ignore"],
-                },
-              );
-        if (unit && platform === "linux") {
-          child.stderr?.once("data", () => {
-            const unregister = child.pid && input.unscoped?.(child.pid);
+                  env: childEnv,
+                  shell: command.shell,
+                  windowsHide: true,
+                })
+              : (input.spawn ?? LaunchedChild.spawnNative)(
+                  childUnit ? "/bin/sh" : command.command,
+                  childUnit
+                    ? [
+                        "-c",
+                        joinScope,
+                        "t3-mcp",
+                        String(input.pid()),
+                        childUnit,
+                        command.command,
+                        ...command.args,
+                      ]
+                    : command.args,
+                  {
+                    cwd,
+                    env: childEnv,
+                    detached: true,
+                    stdio: ["pipe", "pipe", childUnit ? "pipe" : "ignore"],
+                  },
+                );
+          if (childUnit && platform === "linux") {
+            child.stderr?.once("data", () => {
+              const unregister = child.pid && input.unscoped?.(child.pid);
+              if (unregister) child.once("exit", unregister);
+            });
+          }
+          child.stderr?.resume();
+          child.once("spawn", () => {
+            const unregister = child.pid && input.track?.(child.pid);
             if (unregister) child.once("exit", unregister);
           });
-        }
-        child.stderr?.resume();
-        child.once("spawn", () => {
-          const unregister = child.pid && input.track?.(child.pid);
-          if (unregister) child.once("exit", unregister);
-        });
-        return connectStdio(child, push);
-      };
+          return connectStdio(child, push);
+        };
+      const pooledEnvironment: NodeJS.ProcessEnv = { ...environment };
+      delete pooledEnvironment.CLAUDE_CODE_SESSION_ID;
+      delete pooledEnvironment.T3CODE_CLAUDE_CLI;
+      delete pooledEnvironment.T3CODE_THREAD_ID;
+      const connect = connectWith(environment, unit);
+      const connectPooled = connectWith(pooledEnvironment, undefined);
       const id = "~" + NodeCrypto.randomUUID();
+      const poolKey = digest([
+        "claude",
+        session.providerInstanceId,
+        transport.shared === "global" ? undefined : cwd,
+        lastingVariables(environment),
+        transport.command,
+        transport.args,
+      ]);
       const route = yield* openCatalogRoute({
         server: { name, transport },
         session,
         directory,
         environment,
         key: [session.providerInstanceId, source.local],
+        poolKey,
+        idleRestMs: CLAUDE_STDIO_IDLE_REST_MS,
         connect,
+        connectPooled,
         startupMs,
       });
       owned.set(id, route);

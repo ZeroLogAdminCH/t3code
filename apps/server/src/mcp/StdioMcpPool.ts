@@ -1,0 +1,340 @@
+import type { McpStdioTransport } from "@t3tools/contracts/agentTools";
+import * as Predicate from "effect/Predicate";
+
+import type { Catalog, Connect, Connection, Message } from "./StdioMcp.ts";
+
+const BROWSER_MCP_PATTERN =
+  /(?:@playwright\/mcp|chrome-devtools-mcp|playwright-mcp|puppeteer-mcp)/i;
+
+/** Browser MCP servers hold per-thread tabs and must never be pooled or aggressively rested. */
+export function isBrowserMcpTransport(transport: Pick<McpStdioTransport, "command" | "args">) {
+  const joined = [transport.command, ...transport.args].join("\n");
+  return BROWSER_MCP_PATTERN.test(joined);
+}
+
+/**
+ * Only servers that explicitly declare statelessness or exclusively read-only tools are
+ * automatically eligible for cross-thread pooling without explicit opt-in.
+ */
+export function isPoolableStdioCatalog(catalog: Catalog | undefined): boolean {
+  if (catalog === undefined) return false;
+  if (catalog.stateless) return true;
+  const capabilities = catalog.handshake.capabilities;
+  const resources = Predicate.isReadonlyObject(capabilities.resources)
+    ? capabilities.resources
+    : undefined;
+  if (resources?.subscribe === true) return false;
+  const toolsPage = catalog.pages['["tools/list",null]'];
+  if (!Predicate.isReadonlyObject(toolsPage)) return false;
+  const result = Predicate.isReadonlyObject(toolsPage.result) ? toolsPage.result : undefined;
+  const tools = result?.tools;
+  if (!Array.isArray(tools) || tools.length === 0) return false;
+  return tools.every((tool) => {
+    if (!Predicate.isReadonlyObject(tool)) return false;
+    const annotations = Predicate.isReadonlyObject(tool.annotations) ? tool.annotations : undefined;
+    return annotations?.readOnlyHint === true && annotations.destructiveHint !== true;
+  });
+}
+
+export function shouldPoolStdioServer(
+  transport: McpStdioTransport,
+  catalog: Catalog | undefined,
+): boolean {
+  if (isBrowserMcpTransport(transport)) return false;
+  if (transport.shared === false) return false;
+  if (transport.shared === true || transport.shared === "global") return true;
+  return isPoolableStdioCatalog(catalog);
+}
+
+const DEFAULT_POOL_IDLE_MS = 60_000;
+
+interface PooledLease {
+  readonly id: number;
+  readonly push: (message: Message) => void;
+  readonly pendingIds: Map<string | number, string>;
+  closed: boolean;
+}
+
+type InitializeResult = NonNullable<Message["result"]>;
+
+const withMessageId = (reply: Message, id: Message["id"]): Message => {
+  if (id !== undefined) return { ...reply, id };
+  const { id: _drop, ...rest } = reply;
+  return rest;
+};
+
+interface PooledEntry {
+  readonly key: string;
+  readonly idleMs: number;
+  connection: Connection | undefined;
+  starting: Promise<Connection> | undefined;
+  initResult: InitializeResult | undefined;
+  initPromise: Promise<InitializeResult> | undefined;
+  discoverReply: Message | undefined;
+  discoverPromise: Promise<Message> | undefined;
+  readonly leases: Set<PooledLease>;
+  idleTimer: ReturnType<typeof setTimeout> | undefined;
+  disposed: boolean;
+}
+
+const pool = new Map<string, PooledEntry>();
+let nextLeaseId = 1;
+
+function clearEntryTimer(entry: PooledEntry): void {
+  if (entry.idleTimer !== undefined) {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = undefined;
+  }
+}
+
+function disposeEntry(entry: PooledEntry): void {
+  if (entry.disposed) return;
+  entry.disposed = true;
+  clearEntryTimer(entry);
+  if (pool.get(entry.key) === entry) {
+    pool.delete(entry.key);
+  }
+  const conn = entry.connection;
+  entry.connection = undefined;
+  entry.starting = undefined;
+  entry.initPromise = undefined;
+  entry.discoverPromise = undefined;
+  for (const lease of entry.leases) {
+    lease.closed = true;
+    lease.pendingIds.clear();
+  }
+  entry.leases.clear();
+  conn?.close();
+}
+
+function scheduleEntryIdle(entry: PooledEntry): void {
+  clearEntryTimer(entry);
+  if (entry.disposed || entry.leases.size > 0) return;
+  if (entry.idleMs <= 0) {
+    disposeEntry(entry);
+    return;
+  }
+  // oxlint-disable-next-line effecttsgo/global-timers -- Unref'd pool reaper outside any Effect fiber.
+  entry.idleTimer = setTimeout(() => {
+    if (entry.leases.size === 0) disposeEntry(entry);
+  }, entry.idleMs);
+  entry.idleTimer.unref?.();
+}
+
+/** Closes all pooled stdio MCP child processes (used on shutdown and in tests). */
+export function closeAllPooledStdioConnections(): void {
+  for (const entry of Array.from(pool.values())) {
+    disposeEntry(entry);
+  }
+}
+
+/**
+ * Wraps a stdio `Connect` factory so compatible sessions sharing the exact isolation key
+ * multiplex JSON-RPC requests over one child process without sharing per-session request IDs.
+ */
+export function makePooledStdioConnect(
+  poolKey: string,
+  rawConnect: Connect,
+  idleMs = DEFAULT_POOL_IDLE_MS,
+): Connect {
+  return async (push) => {
+    let entry = pool.get(poolKey);
+    if (entry !== undefined && (entry.disposed || entry.connection?.closed)) {
+      disposeEntry(entry);
+      entry = undefined;
+    }
+    if (entry === undefined) {
+      entry = {
+        key: poolKey,
+        idleMs,
+        connection: undefined,
+        starting: undefined,
+        initResult: undefined,
+        initPromise: undefined,
+        discoverReply: undefined,
+        discoverPromise: undefined,
+        leases: new Set(),
+        idleTimer: undefined,
+        disposed: false,
+      };
+      pool.set(poolKey, entry);
+    }
+    const activeEntry = entry;
+    clearEntryTimer(activeEntry);
+
+    const lease: PooledLease = {
+      id: nextLeaseId++,
+      push,
+      pendingIds: new Map(),
+      closed: false,
+    };
+    activeEntry.leases.add(lease);
+
+    const ensureConnection = async (): Promise<Connection> => {
+      if (activeEntry.disposed) throw new Error("Pooled MCP server stopped");
+      if (activeEntry.connection && !activeEntry.connection.closed) return activeEntry.connection;
+      if (activeEntry.starting) return activeEntry.starting;
+      const startPromise = Promise.resolve(
+        rawConnect((notification) => {
+          for (const member of activeEntry.leases) {
+            if (!member.closed) member.push(notification);
+          }
+        }),
+      ).then(
+        (conn) => {
+          if (activeEntry.disposed) {
+            conn.close();
+            throw new Error("Pooled MCP server stopped");
+          }
+          activeEntry.connection = conn;
+          activeEntry.starting = undefined;
+          return conn;
+        },
+        (error) => {
+          disposeEntry(activeEntry);
+          throw error;
+        },
+      );
+      activeEntry.starting = startPromise;
+      return startPromise;
+    };
+
+    try {
+      await ensureConnection();
+    } catch (error) {
+      lease.closed = true;
+      activeEntry.leases.delete(lease);
+      if (activeEntry.leases.size === 0) disposeEntry(activeEntry);
+      throw error;
+    }
+
+    const prefix = `p${lease.id}:`;
+    const namespaceId = (id: Message["id"]): string => `${prefix}${JSON.stringify(id)}`;
+
+    const runInitialize = async (message: Message): Promise<InitializeResult> => {
+      const conn = await ensureConnection();
+      if (activeEntry.initResult !== undefined) return activeEntry.initResult;
+      if (!activeEntry.initPromise) {
+        activeEntry.initPromise = conn
+          .initialize({ ...message, id: "__pool_init__" })
+          .then((result) => {
+            activeEntry.initResult = result;
+            return result;
+          })
+          .catch((error) => {
+            activeEntry.initPromise = undefined;
+            disposeEntry(activeEntry);
+            throw error;
+          });
+      }
+      return activeEntry.initPromise;
+    };
+
+    const runDiscover = async (message: Message, signal?: AbortSignal): Promise<Message> => {
+      const conn = await ensureConnection();
+      if (activeEntry.discoverReply !== undefined) {
+        return withMessageId(activeEntry.discoverReply, message.id);
+      }
+      if (!activeEntry.discoverPromise) {
+        activeEntry.discoverPromise = conn
+          .ask({ ...message, id: "__pool_discover__" }, signal)
+          .then((reply) => {
+            activeEntry.discoverReply = reply;
+            return reply;
+          })
+          .catch((error) => {
+            activeEntry.discoverPromise = undefined;
+            throw error;
+          });
+      }
+      const reply = await activeEntry.discoverPromise;
+      return withMessageId(reply, message.id);
+    };
+
+    const send = (message: Message) => {
+      if (lease.closed || activeEntry.disposed) return;
+      const conn = activeEntry.connection;
+      if (!conn || conn.closed) return;
+      if (message.method === "notifications/initialized") {
+        // The pool sends notifications/initialized once when initializing the shared child.
+        return;
+      }
+      if (message.method === "notifications/cancelled") {
+        const origId = message.params?.requestId;
+        if (typeof origId === "string" || typeof origId === "number") {
+          const mapped = lease.pendingIds.get(origId);
+          if (mapped !== undefined) {
+            lease.pendingIds.delete(origId);
+            conn.send({
+              ...message,
+              params: { ...message.params, requestId: mapped },
+            });
+          }
+        }
+        return;
+      }
+      conn.send(message);
+    };
+
+    const ask = async (message: Message, signal?: AbortSignal): Promise<Message> => {
+      if (lease.closed || activeEntry.disposed) throw new Error("MCP lease closed");
+      if (message.method === "initialize") {
+        const result = await runInitialize(message);
+        return {
+          jsonrpc: "2.0",
+          ...(message.id === undefined ? {} : { id: message.id }),
+          result,
+        };
+      }
+      if (message.method === "server/discover") {
+        return runDiscover(message, signal);
+      }
+      const conn = await ensureConnection();
+      const origId = message.id;
+      const wireId = namespaceId(origId);
+      if (origId !== undefined) {
+        lease.pendingIds.set(origId, wireId);
+      }
+      try {
+        const reply = await conn.ask({ ...message, id: wireId }, signal);
+        return withMessageId(reply, origId);
+      } finally {
+        if (origId !== undefined && lease.pendingIds.get(origId) === wireId) {
+          lease.pendingIds.delete(origId);
+        }
+      }
+    };
+
+    const initialize = (message: Message) => runInitialize(message);
+
+    const close = () => {
+      if (lease.closed) return;
+      lease.closed = true;
+      const conn = activeEntry.connection;
+      if (conn && !conn.closed) {
+        for (const wireId of lease.pendingIds.values()) {
+          conn.send({
+            jsonrpc: "2.0",
+            method: "notifications/cancelled",
+            params: { requestId: wireId },
+          });
+        }
+      }
+      lease.pendingIds.clear();
+      activeEntry.leases.delete(lease);
+      if (activeEntry.leases.size === 0) {
+        scheduleEntryIdle(activeEntry);
+      }
+    };
+
+    return {
+      send,
+      ask,
+      initialize,
+      close,
+      get closed() {
+        return lease.closed || activeEntry.disposed || Boolean(activeEntry.connection?.closed);
+      },
+    } satisfies Connection;
+  };
+}

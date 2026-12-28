@@ -12,6 +12,11 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import { Catalog, type Connect, makeStdioRoute, type StdioServer } from "./StdioMcp.ts";
+import {
+  isBrowserMcpTransport,
+  makePooledStdioConnect,
+  shouldPoolStdioServer,
+} from "./StdioMcpPool.ts";
 
 const stringify = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const decodeCatalog = Schema.decodeUnknownEffect(
@@ -30,7 +35,7 @@ export const catalogMaxAgeMs = 4 * 60 * 60_000;
 const refreshMs = 15 * 60_000;
 const catalogWrites = Semaphore.makeUnsafe(1);
 
-function catalogTtl(catalog: typeof Catalog.Type) {
+function catalogTtl(catalog: Catalog) {
   const results = [catalog.handshake, ...Object.values(catalog.pages).map((page) => page.result)];
   const hints = results.flatMap((result) =>
     Predicate.isReadonlyObject(result) && typeof result.ttlMs === "number" ? [result.ttlMs] : [],
@@ -64,7 +69,10 @@ export const openCatalogRoute = Effect.fn("StdioCatalog.openCatalogRoute")(funct
   /** What else the list depends on, such as the provider instance and the project. */
   readonly key: ReadonlyArray<string | undefined>;
   readonly connect: Connect;
+  readonly connectPooled?: Connect;
   readonly startupMs?: number;
+  readonly poolKey?: string;
+  readonly idleRestMs?: number;
 }) {
   const { server, session, directory, environment, connect } = input;
   const { name, transport } = server;
@@ -108,7 +116,7 @@ export const openCatalogRoute = Effect.fn("StdioCatalog.openCatalogRoute")(funct
   }).pipe(catalogWrites.withPermits(1), Effect.ignore);
   let savedTime = saved?.time;
   const save = Effect.fn("StdioCatalog.save")(function* (
-    catalog: typeof Catalog.Type,
+    catalog: Catalog,
     expected: string | undefined,
     complete: boolean,
   ) {
@@ -132,10 +140,18 @@ export const openCatalogRoute = Effect.fn("StdioCatalog.openCatalogRoute")(funct
       if (marker === expected) marker = undefined;
     }
   }, catalogWrites.withPermits(1));
+  const pooled =
+    input.poolKey !== undefined && shouldPoolStdioServer(transport, catalog)
+      ? makePooledStdioConnect(input.poolKey, input.connectPooled ?? connect)
+      : connect;
+  const effectiveIdleRestMs =
+    input.idleRestMs !== undefined && !isBrowserMcpTransport(transport)
+      ? input.idleRestMs
+      : undefined;
   return yield* makeStdioRoute(
     server,
     (push) =>
-      connect((event) => {
+      pooled((event) => {
         if (event.method?.endsWith("/list_changed")) {
           marker = NodeCrypto.randomUUID();
           runFork(
@@ -154,6 +170,7 @@ export const openCatalogRoute = Effect.fn("StdioCatalog.openCatalogRoute")(funct
     input.startupMs,
     (value, complete) => save(value, marker, complete),
     !catalog || age >= catalogTtl(catalog),
+    effectiveIdleRestMs,
   );
 });
 
