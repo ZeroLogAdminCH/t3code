@@ -52,6 +52,7 @@ const cancelTimeout = Duration.seconds(15);
 const closeSessionTimeout = Duration.seconds(3);
 const DEFAULT_SHARED_IDLE_CLOSE_MS = 15_000;
 const maxStartupMetadataUpdates = 64;
+const maxLeaseSessionUpdateQueueSize = 16_384;
 const maxStderrChunkLength = 32_768;
 
 // Per-thread variables that must never be inherited by sibling sessions sharing one ACP process.
@@ -326,6 +327,10 @@ interface LeaseHandlers {
   readonly extNotification: Map<string, ExtNotificationHandler>;
   unknownExtRequest?: UnknownExtRequestHandler;
   unknownExtNotification?: UnknownExtNotificationHandler;
+  readonly onIncomingRequest?: AcpSessionRuntimeOptions["onIncomingRequest"];
+  readonly onOutgoingResponse?: AcpSessionRuntimeOptions["onOutgoingResponse"];
+  readonly onOutgoingResponseFailure?: AcpSessionRuntimeOptions["onOutgoingResponseFailure"];
+  readonly onUndecodableNotification?: AcpSessionRuntimeOptions["onUndecodableNotification"];
   readonly onTermination: (error: EffectAcpErrors.AcpError) => Effect.Effect<void>;
   readonly onStderr?: (text: string) => Effect.Effect<void, EffectAcpErrors.AcpError>;
   readonly transformSessionUpdate?: (
@@ -337,7 +342,8 @@ interface SharedProcessSlot {
   readonly poolKey: string;
   readonly ready: Deferred.Deferred<
     | { readonly _tag: "Ready"; readonly process: SharedAcpProcess }
-    | { readonly _tag: "Unshareable" },
+    | { readonly _tag: "Unshareable" }
+    | { readonly _tag: "Retry" },
     EffectAcpErrors.AcpError
   >;
   process: SharedAcpProcess | undefined;
@@ -355,14 +361,18 @@ interface SharedAcpProcess {
   readonly leases: Set<LeaseHandlers>;
   readonly leasesBySessionId: Map<string, LeaseHandlers>;
   readonly mcpConnections: Map<string, LeaseHandlers>;
+  readonly requestOwners: Map<string, LeaseHandlers>;
   readonly pendingMetadata: Array<EffectAcpSchema.SessionNotification>;
   readonly idleCloseMs: number;
   readonly retire: (error: EffectAcpErrors.AcpError) => Effect.Effect<void>;
-  readonly closeProcess: () => Effect.Effect<void>;
+  readonly closeProcess: (options?: {
+    readonly skipIdleInterrupt?: boolean;
+  }) => Effect.Effect<void>;
   readonly enrichProcessExitWithStderr: (
     error: EffectAcpErrors.AcpError,
   ) => Effect.Effect<EffectAcpErrors.AcpError>;
   idleFiber: Fiber.Fiber<void, never> | undefined;
+  pendingAcquires: number;
   closed: boolean;
   authenticated: boolean;
   readonly authLock: Semaphore.Semaphore;
@@ -375,7 +385,7 @@ const clearIdleFiber = Effect.fnUntraced(function* (proc: SharedAcpProcess) {
   const fiber = proc.idleFiber;
   proc.idleFiber = undefined;
   if (fiber !== undefined) {
-    yield* Fiber.interrupt(fiber);
+    yield* Fiber.interrupt(fiber).pipe(Effect.ignore);
   }
 });
 
@@ -422,406 +432,490 @@ const spawnSharedProcess = Effect.fn("SharedAcpProcessPool.spawnSharedProcess")(
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const agentScope = yield* AgentScope;
   const homeDirectory = yield* HostProcess.HomeDirectory;
-  const processScope = yield* Scope.make();
-
-  const extendEnv = options.spawn.extendEnv ?? options.spawn.env === undefined;
-  const sanitizedEnv = sanitizeSharedProcessEnv(options.spawn.env);
-  const spawnCommand =
-    options.spawn.shell === false
-      ? { command: options.spawn.command, args: options.spawn.args, shell: false }
-      : yield* resolveSpawnCommand(options.spawn.command, options.spawn.args, {
-          ...(sanitizedEnv ? { env: sanitizedEnv } : {}),
-          extendEnv,
-        });
-  const commandLookupEnv = extendEnv ? { ...process.env, ...sanitizedEnv } : (sanitizedEnv ?? {});
-  const scopedLaunch = yield* agentScope.wrap({
-    command: spawnCommand.command,
-    args: spawnCommand.args,
-    name: "acp",
-    shared: true,
-    env: commandLookupEnv,
-  });
-  const scopedSpawnCommand = spawnCommand.shell ? spawnCommand : { ...scopedLaunch, shell: false };
-  const scopeUnit = scopedLaunch.unit;
-  const stopper = createScopeStopper(agentScope, scopeUnit);
-  yield* Scope.addFinalizer(processScope, stopper.stop());
-
-  const child = yield* spawner
-    .spawn(
-      ChildProcess.make(scopedSpawnCommand.command, scopedSpawnCommand.args, {
-        ...(sanitizedEnv || scopedLaunch.env
-          ? { env: { ...sanitizedEnv, ...scopedLaunch.env } }
-          : {}),
-        extendEnv,
-        shell: scopedSpawnCommand.shell,
-        forceKillAfter: "5 seconds",
-      }),
-    )
-    .pipe(
-      Effect.provideService(Scope.Scope, processScope),
-      Effect.mapError(
-        (cause) =>
-          new EffectAcpErrors.AcpSpawnError({
-            command: options.spawn.command,
-            cause,
-          }),
-      ),
-      Effect.onError(() => Scope.close(processScope, Exit.void)),
-    );
-
-  if (scopeUnit !== undefined) {
-    yield* agentScope.hold(scopeUnit, child.pid);
-    yield* child.exitCode.pipe(
-      Effect.matchEffect({
-        onFailure: (cause) => stopper.stop(exitSignalFromCause(cause) === "SIGKILL"),
-        onSuccess: () => stopper.stop(false),
-      }),
-      Effect.forkIn(processScope),
-    );
+  if (options.onBeforeSharedSpawn !== undefined) {
+    yield* options.onBeforeSharedSpawn().pipe(Effect.ignore);
   }
-  yield* Scope.addFinalizer(processScope, Effect.sync(stopper.beginTeardown));
-
-  const terminationErrorRef = yield* Ref.make<Option.Option<EffectAcpErrors.AcpError>>(
-    Option.none(),
-  );
-  const stderrTailRef = yield* Ref.make("");
-  const stderrDrained = yield* Deferred.make<void>();
-  const leases = new Set<LeaseHandlers>();
-  const leasesBySessionId = new Map<string, LeaseHandlers>();
-  const mcpConnections = new Map<string, LeaseHandlers>();
-  const pendingMetadata: Array<EffectAcpSchema.SessionNotification> = [];
-  let shuttingDown = false;
-
-  const enrichProcessExitWithStderr = (
-    error: EffectAcpErrors.AcpError,
-  ): Effect.Effect<EffectAcpErrors.AcpError> =>
-    error._tag !== "AcpProcessExitedError" || (error.stderr?.trim().length ?? 0) > 0
-      ? Effect.succeed(error)
-      : Deferred.await(stderrDrained).pipe(
-          Effect.timeout("250 millis"),
-          Effect.ignore,
-          Effect.andThen(Ref.get(stderrTailRef)),
-          Effect.map((tail) => {
-            const stderr = sanitizeAcpStderrExcerpt(tail, homeDirectory);
-            return stderr.length === 0
-              ? error
-              : new EffectAcpErrors.AcpProcessExitedError({
-                  ...(error.code !== undefined ? { code: error.code } : {}),
-                  ...(error.signal !== undefined ? { signal: error.signal } : {}),
-                  ...(error.pid !== undefined ? { pid: error.pid } : {}),
-                  stderr,
-                  ...(error.cause !== undefined ? { cause: error.cause } : {}),
-                });
-          }),
-        );
-
-  const recordTermination = Effect.fn("SharedAcpProcessPool.recordTermination")(function* (
-    error: EffectAcpErrors.AcpError,
-  ) {
-    if (shuttingDown) return;
-    evictSlot(poolKey, slot);
-    const enriched = yield* enrichProcessExitWithStderr(error);
-    const first = yield* Ref.modify(terminationErrorRef, (current) =>
-      Option.isSome(current)
-        ? ([false, current] as const)
-        : ([true, Option.some(enriched)] as const),
-    );
-    if (!first) return;
-    yield* Effect.forEach(Array.from(leases), (lease) => lease.onTermination(enriched), {
-      concurrency: "unbounded",
-      discard: true,
+  const processScope = yield* Scope.make();
+  let published = false;
+  return yield* Effect.gen(function* () {
+    const extendEnv = options.spawn.extendEnv ?? options.spawn.env === undefined;
+    const sanitizedEnv = sanitizeSharedProcessEnv(options.spawn.env);
+    const spawnCommand =
+      options.spawn.shell === false
+        ? { command: options.spawn.command, args: options.spawn.args, shell: false }
+        : yield* resolveSpawnCommand(options.spawn.command, options.spawn.args, {
+            ...(sanitizedEnv ? { env: sanitizedEnv } : {}),
+            extendEnv,
+          });
+    const commandLookupEnv = extendEnv ? { ...process.env, ...sanitizedEnv } : (sanitizedEnv ?? {});
+    const scopedLaunch = yield* agentScope.wrap({
+      command: spawnCommand.command,
+      args: spawnCommand.args,
+      name: "acp",
+      shared: true,
+      env: commandLookupEnv,
     });
-  });
+    const scopedSpawnCommand = spawnCommand.shell
+      ? spawnCommand
+      : { ...scopedLaunch, shell: false };
+    const scopeUnit = scopedLaunch.unit;
+    const stopper = createScopeStopper(agentScope, scopeUnit);
+    yield* Scope.addFinalizer(processScope, stopper.stop());
 
-  yield* child.stderr.pipe(
-    Stream.decodeText(),
-    Stream.runForEach((chunk) =>
-      Ref.update(stderrTailRef, (current) => appendAcpStderrTail(current, chunk)).pipe(
-        Effect.andThen(
-          Effect.forEach(
-            Array.from(leases),
-            (lease) =>
-              lease.onStderr ? lease.onStderr(chunk.slice(-maxStderrChunkLength)) : Effect.void,
-            { concurrency: "unbounded", discard: true },
-          ).pipe(
-            Effect.catch((error) =>
-              Effect.gen(function* () {
-                stopper.beginTeardown();
-                yield* recordTermination(error);
-                yield* child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
-              }),
+    const child = yield* spawner
+      .spawn(
+        ChildProcess.make(scopedSpawnCommand.command, scopedSpawnCommand.args, {
+          ...(sanitizedEnv || scopedLaunch.env
+            ? { env: { ...sanitizedEnv, ...scopedLaunch.env } }
+            : {}),
+          extendEnv,
+          shell: scopedSpawnCommand.shell,
+          forceKillAfter: "5 seconds",
+        }),
+      )
+      .pipe(
+        Effect.provideService(Scope.Scope, processScope),
+        Effect.mapError(
+          (cause) =>
+            new EffectAcpErrors.AcpSpawnError({
+              command: options.spawn.command,
+              cause,
+            }),
+        ),
+        Effect.onError(() => Scope.close(processScope, Exit.void)),
+      );
+
+    if (scopeUnit !== undefined) {
+      yield* agentScope.hold(scopeUnit, child.pid);
+      yield* child.exitCode.pipe(
+        Effect.matchEffect({
+          onFailure: (cause) => stopper.stop(exitSignalFromCause(cause) === "SIGKILL"),
+          onSuccess: () => stopper.stop(false),
+        }),
+        Effect.forkIn(processScope),
+      );
+    }
+    yield* Scope.addFinalizer(processScope, Effect.sync(stopper.beginTeardown));
+
+    const terminationErrorRef = yield* Ref.make<Option.Option<EffectAcpErrors.AcpError>>(
+      Option.none(),
+    );
+    const stderrTailRef = yield* Ref.make("");
+    const stderrDrained = yield* Deferred.make<void>();
+    const leases = new Set<LeaseHandlers>();
+    const leasesBySessionId = new Map<string, LeaseHandlers>();
+    const mcpConnections = new Map<string, LeaseHandlers>();
+    const requestOwners = new Map<string, LeaseHandlers>();
+    const pendingMetadata: Array<EffectAcpSchema.SessionNotification> = [];
+    let shuttingDown = false;
+
+    const enrichProcessExitWithStderr = (
+      error: EffectAcpErrors.AcpError,
+    ): Effect.Effect<EffectAcpErrors.AcpError> =>
+      error._tag !== "AcpProcessExitedError" || (error.stderr?.trim().length ?? 0) > 0
+        ? Effect.succeed(error)
+        : Deferred.await(stderrDrained).pipe(
+            Effect.timeout("250 millis"),
+            Effect.ignore,
+            Effect.andThen(Ref.get(stderrTailRef)),
+            Effect.map((tail) => {
+              const stderr = sanitizeAcpStderrExcerpt(tail, homeDirectory);
+              return stderr.length === 0
+                ? error
+                : new EffectAcpErrors.AcpProcessExitedError({
+                    ...(error.code !== undefined ? { code: error.code } : {}),
+                    ...(error.signal !== undefined ? { signal: error.signal } : {}),
+                    ...(error.pid !== undefined ? { pid: error.pid } : {}),
+                    stderr,
+                    ...(error.cause !== undefined ? { cause: error.cause } : {}),
+                  });
+            }),
+          );
+
+    const recordTermination = Effect.fn("SharedAcpProcessPool.recordTermination")(function* (
+      error: EffectAcpErrors.AcpError,
+    ) {
+      if (shuttingDown) return;
+      evictSlot(poolKey, slot);
+      const enriched = yield* enrichProcessExitWithStderr(error);
+      const first = yield* Ref.modify(terminationErrorRef, (current) =>
+        Option.isSome(current)
+          ? ([false, current] as const)
+          : ([true, Option.some(enriched)] as const),
+      );
+      if (!first) return;
+      yield* Effect.forEach(Array.from(leases), (lease) => lease.onTermination(enriched), {
+        concurrency: "unbounded",
+        discard: true,
+      });
+    });
+
+    yield* child.stderr.pipe(
+      Stream.decodeText(),
+      Stream.runForEach((chunk) =>
+        Ref.update(stderrTailRef, (current) => appendAcpStderrTail(current, chunk)).pipe(
+          Effect.andThen(
+            Effect.forEach(
+              Array.from(leases),
+              (lease) =>
+                lease.onStderr ? lease.onStderr(chunk.slice(-maxStderrChunkLength)) : Effect.void,
+              { concurrency: "unbounded", discard: true },
+            ).pipe(
+              Effect.catch((error) =>
+                Effect.gen(function* () {
+                  stopper.beginTeardown();
+                  yield* recordTermination(error);
+                  yield* child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
+                }),
+              ),
             ),
           ),
         ),
       ),
-    ),
-    Effect.ensuring(Deferred.succeed(stderrDrained, undefined)),
-    Effect.ignore,
-    Effect.forkIn(processScope),
-  );
-
-  const acpContext = yield* Layer.build(
-    EffectAcpClient.layerChildProcess(child, {
-      ...(options.transformStdout ? { transformStdout: options.transformStdout } : {}),
-      ...(options.protocolLogging?.logIncoming !== undefined
-        ? { logIncoming: options.protocolLogging.logIncoming }
-        : {}),
-      ...(options.protocolLogging?.logOutgoing !== undefined
-        ? { logOutgoing: options.protocolLogging.logOutgoing }
-        : {}),
-      ...(options.protocolLogging?.logger ? { logger: options.protocolLogging.logger } : {}),
-      ...(options.onIncomingRequest ? { onIncomingRequest: options.onIncomingRequest } : {}),
-      onTermination: (error) =>
-        recordTermination(error).pipe(
-          Effect.ensuring(
-            Scope.close(processScope, Exit.fail(error)).pipe(Effect.forkDetach, Effect.asVoid),
-          ),
-        ),
-      ...(options.onOutgoingResponseFailure
-        ? { onOutgoingResponseFailure: options.onOutgoingResponseFailure }
-        : {}),
-      ...(options.onOutgoingResponse ? { onOutgoingResponse: options.onOutgoingResponse } : {}),
-      ...(options.onUndecodableNotification
-        ? { onUndecodableNotification: options.onUndecodableNotification }
-        : {}),
-    }),
-  ).pipe(
-    Effect.provideService(Scope.Scope, processScope),
-    Effect.onError(() => Scope.close(processScope, Exit.void)),
-  );
-
-  const acp = yield* Effect.service(EffectAcpClient.AcpClient).pipe(Effect.provide(acpContext));
-
-  const leaseForSession = (sessionId: string | undefined): LeaseHandlers | undefined =>
-    sessionId === undefined ? undefined : leasesBySessionId.get(sessionId);
-
-  // Demux all agent-to-client notifications strictly by sessionId without blocking the shared reader.
-  yield* acp.handleSessionUpdate((notification) =>
-    Effect.sync(() => {
-      const lease = leaseForSession(notification.sessionId);
-      if (lease === undefined) {
-        if (isStartupMetadataUpdate(notification)) {
-          pendingMetadata.push(notification);
-          if (pendingMetadata.length > maxStartupMetadataUpdates) pendingMetadata.shift();
-        }
-        return;
-      }
-      lease.enqueueSessionUpdate(notification);
-    }),
-  );
-
-  yield* acp.handleRequestPermission((request, context) => {
-    const lease = leaseForSession(request.sessionId);
-    return lease?.requestPermission
-      ? lease.requestPermission(request, context)
-      : unsupportedRequest("session/request_permission");
-  });
-  yield* acp.handleElicitation((request, context) => {
-    const sessionId =
-      "sessionId" in request && typeof request.sessionId === "string"
-        ? request.sessionId
-        : undefined;
-    const lease = leaseForSession(sessionId);
-    return lease?.elicitation
-      ? lease.elicitation(request, context)
-      : unsupportedRequest("elicitation/create");
-  });
-  yield* acp.handleElicitationComplete((notification) => {
-    const lease = leaseForSession((notification as { readonly sessionId?: string }).sessionId);
-    if (lease?.elicitationComplete) return lease.elicitationComplete(notification);
-    return Effect.forEach(
-      Array.from(leases),
-      (candidate) =>
-        candidate.elicitationComplete ? candidate.elicitationComplete(notification) : Effect.void,
-      { concurrency: "unbounded", discard: true },
+      Effect.ensuring(Deferred.succeed(stderrDrained, undefined)),
+      Effect.ignore,
+      Effect.forkIn(processScope),
     );
-  });
-  yield* acp.handleReadTextFile((request, context) => {
-    const lease = leaseForSession(request.sessionId);
-    return lease?.readTextFile
-      ? lease.readTextFile(request, context)
-      : unsupportedRequest("fs/read_text_file");
-  });
-  yield* acp.handleWriteTextFile((request, context) => {
-    const lease = leaseForSession(request.sessionId);
-    return lease?.writeTextFile
-      ? lease.writeTextFile(request, context)
-      : unsupportedRequest("fs/write_text_file");
-  });
-  yield* acp.handleCreateTerminal((request, context) => {
-    const lease = leaseForSession(request.sessionId);
-    return lease?.createTerminal
-      ? lease.createTerminal(request, context)
-      : unsupportedRequest("terminal/create");
-  });
-  yield* acp.handleTerminalOutput((request, context) => {
-    const lease = leaseForSession(request.sessionId);
-    return lease?.terminalOutput
-      ? lease.terminalOutput(request, context)
-      : unsupportedRequest("terminal/output");
-  });
-  yield* acp.handleTerminalWaitForExit((request, context) => {
-    const lease = leaseForSession(request.sessionId);
-    return lease?.terminalWaitForExit
-      ? lease.terminalWaitForExit(request, context)
-      : unsupportedRequest("terminal/wait_for_exit");
-  });
-  yield* acp.handleTerminalKill((request, context) => {
-    const lease = leaseForSession(request.sessionId);
-    return lease?.terminalKill
-      ? lease.terminalKill(request, context)
-      : unsupportedRequest("terminal/kill");
-  });
-  yield* acp.handleTerminalRelease((request, context) => {
-    const lease = leaseForSession(request.sessionId);
-    return lease?.terminalRelease
-      ? lease.terminalRelease(request, context)
-      : unsupportedRequest("terminal/release");
-  });
-  yield* acp.handleMcpConnect((request, context) => {
-    const sessionId = (request as { readonly sessionId?: string }).sessionId;
-    const lease = leaseForSession(sessionId);
-    if (!lease?.mcpConnect) return unsupportedRequest("mcp/connect");
-    return lease.mcpConnect(request, context).pipe(
-      Effect.tap((response) =>
-        Effect.sync(() => {
-          const connectionId = (response as { readonly connectionId?: string }).connectionId;
-          if (connectionId !== undefined) mcpConnections.set(connectionId, lease);
-        }),
+
+    const acpContext = yield* Layer.build(
+      EffectAcpClient.layerChildProcess(child, {
+        ...(options.transformStdout ? { transformStdout: options.transformStdout } : {}),
+        ...(options.protocolLogging?.logIncoming !== undefined
+          ? { logIncoming: options.protocolLogging.logIncoming }
+          : {}),
+        ...(options.protocolLogging?.logOutgoing !== undefined
+          ? { logOutgoing: options.protocolLogging.logOutgoing }
+          : {}),
+        ...(options.protocolLogging?.logger ? { logger: options.protocolLogging.logger } : {}),
+        onTermination: (error) =>
+          recordTermination(error).pipe(
+            Effect.ensuring(
+              Scope.close(processScope, Exit.fail(error)).pipe(Effect.forkDetach, Effect.asVoid),
+            ),
+          ),
+        onOutgoingResponseFailure: (requestId, error) => {
+          const owner = requestOwners.get(requestId);
+          requestOwners.delete(requestId);
+          return owner?.onOutgoingResponseFailure
+            ? owner.onOutgoingResponseFailure(requestId, error)
+            : Effect.void;
+        },
+        onOutgoingResponse: (requestId) => {
+          const owner = requestOwners.get(requestId);
+          requestOwners.delete(requestId);
+          return owner?.onOutgoingResponse ? owner.onOutgoingResponse(requestId) : Effect.void;
+        },
+        onUndecodableNotification: (method, payload) =>
+          Effect.forEach(
+            Array.from(leases),
+            (lease) =>
+              lease.onUndecodableNotification
+                ? lease.onUndecodableNotification(method, payload)
+                : Effect.void,
+            { concurrency: "unbounded", discard: true },
+          ),
+      }),
+    ).pipe(
+      Effect.provideService(Scope.Scope, processScope),
+      Effect.onError(() => Scope.close(processScope, Exit.void)),
+    );
+
+    const acp = yield* Effect.service(EffectAcpClient.AcpClient).pipe(Effect.provide(acpContext));
+
+    const leaseForSession = (sessionId: string | undefined): LeaseHandlers | undefined =>
+      sessionId === undefined ? undefined : leasesBySessionId.get(sessionId);
+
+    const dispatchLeaseRequest = <A>(
+      lease: LeaseHandlers | undefined,
+      method: string,
+      payload: unknown,
+      context: EffectAcpProtocol.AcpRequestContext,
+      invoke: (owner: LeaseHandlers) => Effect.Effect<A, EffectAcpErrors.AcpError> | undefined,
+    ): Effect.Effect<A, EffectAcpErrors.AcpError> => {
+      if (lease === undefined) return unsupportedRequest(method);
+      const effect = invoke(lease);
+      if (effect === undefined) return unsupportedRequest(method);
+      requestOwners.set(context.requestId, lease);
+      return (
+        lease.onIncomingRequest
+          ? lease.onIncomingRequest(context.requestId, method, payload)
+          : Effect.void
+      ).pipe(Effect.andThen(effect));
+    };
+
+    // Demux all agent-to-client notifications strictly by sessionId without blocking the shared reader.
+    yield* acp.handleSessionUpdate((notification) =>
+      Effect.sync(() => {
+        const lease = leaseForSession(notification.sessionId);
+        if (lease === undefined) {
+          if (isStartupMetadataUpdate(notification)) {
+            pendingMetadata.push(notification);
+            if (pendingMetadata.length > maxStartupMetadataUpdates) pendingMetadata.shift();
+          }
+          return;
+        }
+        lease.enqueueSessionUpdate(notification);
+      }),
+    );
+
+    yield* acp.handleRequestPermission((request, context) =>
+      dispatchLeaseRequest(
+        leaseForSession(request.sessionId),
+        "session/request_permission",
+        request,
+        context,
+        (lease) => lease.requestPermission?.(request, context),
       ),
     );
-  });
-  yield* acp.handleMcpMessage((request, context) => {
-    const lease = mcpConnections.get(request.connectionId);
-    return lease?.mcpMessage
-      ? lease.mcpMessage(request, context)
-      : unsupportedRequest("mcp/message");
-  });
-  yield* acp.handleMcpDisconnect((request, context) => {
-    const lease = mcpConnections.get(request.connectionId);
-    mcpConnections.delete(request.connectionId);
-    return lease?.mcpDisconnect
-      ? lease.mcpDisconnect(request, context)
-      : unsupportedRequest("mcp/disconnect");
-  });
-  yield* acp.handleMcpNotification((notification) => {
-    const lease = mcpConnections.get(notification.connectionId);
-    return lease?.mcpNotification ? lease.mcpNotification(notification) : Effect.void;
-  });
-  yield* acp.handleUnknownExtRequest((method, payload, context) => {
-    const sessionId =
-      typeof payload === "object" && payload !== null && "sessionId" in payload
-        ? String((payload as { readonly sessionId: unknown }).sessionId)
-        : undefined;
-    const lease = leaseForSession(sessionId);
-    const handler = lease?.extRequest.get(method);
-    if (handler) return handler(payload, context);
-    if (lease?.unknownExtRequest) return lease.unknownExtRequest(method, payload, context);
-    return unsupportedRequest(method);
-  });
-  yield* acp.handleUnknownExtNotification((method, payload) => {
-    const sessionId =
-      typeof payload === "object" && payload !== null && "sessionId" in payload
-        ? String((payload as { readonly sessionId: unknown }).sessionId)
-        : undefined;
-    const lease = leaseForSession(sessionId);
-    const handler = lease?.extNotification.get(method);
-    if (handler) return handler(payload);
-    if (lease?.unknownExtNotification) return lease.unknownExtNotification(method, payload);
-    return Effect.void;
-  });
+    yield* acp.handleElicitation((request, context) => {
+      const sessionId =
+        "sessionId" in request && typeof request.sessionId === "string"
+          ? request.sessionId
+          : undefined;
+      return dispatchLeaseRequest(
+        leaseForSession(sessionId),
+        "elicitation/create",
+        request,
+        context,
+        (lease) => lease.elicitation?.(request, context),
+      );
+    });
+    yield* acp.handleElicitationComplete((notification) => {
+      const lease = leaseForSession((notification as { readonly sessionId?: string }).sessionId);
+      if (lease?.elicitationComplete) return lease.elicitationComplete(notification);
+      return Effect.forEach(
+        Array.from(leases),
+        (candidate) =>
+          candidate.elicitationComplete ? candidate.elicitationComplete(notification) : Effect.void,
+        { concurrency: "unbounded", discard: true },
+      );
+    });
+    yield* acp.handleReadTextFile((request, context) =>
+      dispatchLeaseRequest(
+        leaseForSession(request.sessionId),
+        "fs/read_text_file",
+        request,
+        context,
+        (lease) => lease.readTextFile?.(request, context),
+      ),
+    );
+    yield* acp.handleWriteTextFile((request, context) =>
+      dispatchLeaseRequest(
+        leaseForSession(request.sessionId),
+        "fs/write_text_file",
+        request,
+        context,
+        (lease) => lease.writeTextFile?.(request, context),
+      ),
+    );
+    yield* acp.handleCreateTerminal((request, context) =>
+      dispatchLeaseRequest(
+        leaseForSession(request.sessionId),
+        "terminal/create",
+        request,
+        context,
+        (lease) => lease.createTerminal?.(request, context),
+      ),
+    );
+    yield* acp.handleTerminalOutput((request, context) =>
+      dispatchLeaseRequest(
+        leaseForSession(request.sessionId),
+        "terminal/output",
+        request,
+        context,
+        (lease) => lease.terminalOutput?.(request, context),
+      ),
+    );
+    yield* acp.handleTerminalWaitForExit((request, context) =>
+      dispatchLeaseRequest(
+        leaseForSession(request.sessionId),
+        "terminal/wait_for_exit",
+        request,
+        context,
+        (lease) => lease.terminalWaitForExit?.(request, context),
+      ),
+    );
+    yield* acp.handleTerminalKill((request, context) =>
+      dispatchLeaseRequest(
+        leaseForSession(request.sessionId),
+        "terminal/kill",
+        request,
+        context,
+        (lease) => lease.terminalKill?.(request, context),
+      ),
+    );
+    yield* acp.handleTerminalRelease((request, context) =>
+      dispatchLeaseRequest(
+        leaseForSession(request.sessionId),
+        "terminal/release",
+        request,
+        context,
+        (lease) => lease.terminalRelease?.(request, context),
+      ),
+    );
+    yield* acp.handleMcpConnect((request, context) => {
+      const sessionId = (request as { readonly sessionId?: string }).sessionId;
+      return dispatchLeaseRequest(
+        leaseForSession(sessionId),
+        "mcp/connect",
+        request,
+        context,
+        (lease) =>
+          lease.mcpConnect?.(request, context).pipe(
+            Effect.tap((response) =>
+              Effect.sync(() => {
+                const connectionId = (response as { readonly connectionId?: string }).connectionId;
+                if (connectionId !== undefined) mcpConnections.set(connectionId, lease);
+              }),
+            ),
+          ),
+      );
+    });
+    yield* acp.handleMcpMessage((request, context) =>
+      dispatchLeaseRequest(
+        mcpConnections.get(request.connectionId),
+        "mcp/message",
+        request,
+        context,
+        (lease) => lease.mcpMessage?.(request, context),
+      ),
+    );
+    yield* acp.handleMcpDisconnect((request, context) => {
+      const lease = mcpConnections.get(request.connectionId);
+      mcpConnections.delete(request.connectionId);
+      return dispatchLeaseRequest(lease, "mcp/disconnect", request, context, (owner) =>
+        owner.mcpDisconnect?.(request, context),
+      );
+    });
+    yield* acp.handleMcpNotification((notification) => {
+      const lease = mcpConnections.get(notification.connectionId);
+      return lease?.mcpNotification ? lease.mcpNotification(notification) : Effect.void;
+    });
+    yield* acp.handleUnknownExtRequest((method, payload, context) => {
+      const sessionId =
+        typeof payload === "object" && payload !== null && "sessionId" in payload
+          ? String((payload as { readonly sessionId: unknown }).sessionId)
+          : undefined;
+      return dispatchLeaseRequest(leaseForSession(sessionId), method, payload, context, (lease) => {
+        const handler = lease.extRequest.get(method);
+        if (handler) return handler(payload, context);
+        return lease.unknownExtRequest?.(method, payload, context);
+      });
+    });
+    yield* acp.handleUnknownExtNotification((method, payload) => {
+      const sessionId =
+        typeof payload === "object" && payload !== null && "sessionId" in payload
+          ? String((payload as { readonly sessionId: unknown }).sessionId)
+          : undefined;
+      const lease = leaseForSession(sessionId);
+      const handler = lease?.extNotification.get(method);
+      if (handler) return handler(payload);
+      if (lease?.unknownExtNotification) return lease.unknownExtNotification(method, payload);
+      return Effect.void;
+    });
 
-  const initializeClientCapabilities = {
-    fs: {
-      readTextFile: false,
-      writeTextFile: false,
-      ...options.clientCapabilities?.fs,
-    },
-    terminal: options.clientCapabilities?.terminal ?? false,
-    session: { ...options.clientCapabilities?.session, notices: {}, compaction: {} },
-    ...(options.clientCapabilities?.plan ? { plan: options.clientCapabilities.plan } : {}),
-    ...(options.clientCapabilities?.auth ? { auth: options.clientCapabilities.auth } : {}),
-    ...(options.clientCapabilities?.elicitation
-      ? { elicitation: options.clientCapabilities.elicitation }
-      : {}),
-    ...(options.clientCapabilities?._meta ? { _meta: options.clientCapabilities._meta } : {}),
-  } satisfies NonNullable<EffectAcpSchema.InitializeRequest["clientCapabilities"]>;
+    const initializeClientCapabilities = {
+      fs: {
+        readTextFile: false,
+        writeTextFile: false,
+        ...options.clientCapabilities?.fs,
+      },
+      terminal: options.clientCapabilities?.terminal ?? false,
+      session: { ...options.clientCapabilities?.session, notices: {}, compaction: {} },
+      ...(options.clientCapabilities?.plan ? { plan: options.clientCapabilities.plan } : {}),
+      ...(options.clientCapabilities?.auth ? { auth: options.clientCapabilities.auth } : {}),
+      ...(options.clientCapabilities?.elicitation
+        ? { elicitation: options.clientCapabilities.elicitation }
+        : {}),
+      ...(options.clientCapabilities?._meta ? { _meta: options.clientCapabilities._meta } : {}),
+    } satisfies NonNullable<EffectAcpSchema.InitializeRequest["clientCapabilities"]>;
 
-  const initializePayload = {
-    protocolVersion: 2,
-    clientCapabilities: initializeClientCapabilities,
-    clientInfo: options.clientInfo,
-  } satisfies EffectAcpSchema.InitializeRequest;
+    const initializePayload = {
+      protocolVersion: 2,
+      clientCapabilities: initializeClientCapabilities,
+      clientInfo: options.clientInfo,
+    } satisfies EffectAcpSchema.InitializeRequest;
 
-  const initializeResult = yield* acp.agent.initialize(initializePayload).pipe(
-    Effect.timeoutOrElse({
-      duration: startupRequestTimeout,
-      orElse: () =>
-        Effect.fail(
-          new EffectAcpErrors.AcpTransportError({
-            operation: "call-rpc",
-            method: "initialize",
-            detail: "initialize timed out waiting for RPC response",
-            cause: undefined,
-          }),
-        ),
-    }),
-    Effect.catch((error) => enrichProcessExitWithStderr(error).pipe(Effect.flatMap(Effect.fail))),
-    Effect.onError(() => Scope.close(processScope, Exit.void)),
-  );
+    const initializeResult = yield* acp.agent.initialize(initializePayload).pipe(
+      Effect.timeoutOrElse({
+        duration: startupRequestTimeout,
+        orElse: () =>
+          Effect.fail(
+            new EffectAcpErrors.AcpTransportError({
+              operation: "call-rpc",
+              method: "initialize",
+              detail: "initialize timed out waiting for RPC response",
+              cause: undefined,
+            }),
+          ),
+      }),
+      Effect.catch((error) => enrichProcessExitWithStderr(error).pipe(Effect.flatMap(Effect.fail))),
+      Effect.onError(() => Scope.close(processScope, Exit.void)),
+    );
 
-  // Only share ACP agents that explicitly advertise session/close so released sessions free memory.
-  if (initializeResult.agentCapabilities?.sessionCapabilities?.close == null) {
-    unshareableKeys.add(poolKey);
-    evictSlot(poolKey, slot);
-    yield* Scope.close(processScope, Exit.void);
-    return { _tag: "Unshareable" } as const;
-  }
+    // Only share ACP agents that explicitly advertise session/close so released sessions free memory.
+    if (initializeResult.agentCapabilities?.sessionCapabilities?.close == null) {
+      unshareableKeys.add(poolKey);
+      evictSlot(poolKey, slot);
+      yield* Scope.close(processScope, Exit.void);
+      return { _tag: "Unshareable" } as const;
+    }
 
-  const authLock = yield* Semaphore.make(1);
-  const closeProcess = Effect.fn("SharedAcpProcessPool.closeProcess")(function* () {
-    if (sharedProcess.closed) return;
-    sharedProcess.closed = true;
-    shuttingDown = true;
-    yield* clearIdleFiber(sharedProcess);
-    evictSlot(poolKey, slot);
-    yield* Scope.close(processScope, Exit.void);
-  });
+    const authLock = yield* Semaphore.make(1);
+    const closeProcess = (closeOptions?: { readonly skipIdleInterrupt?: boolean }) =>
+      Effect.uninterruptible(
+        Effect.gen(function* () {
+          if (sharedProcess.closed) return;
+          sharedProcess.closed = true;
+          shuttingDown = true;
+          const idle = sharedProcess.idleFiber;
+          sharedProcess.idleFiber = undefined;
+          evictSlot(poolKey, slot);
+          if (!closeOptions?.skipIdleInterrupt && idle !== undefined) {
+            yield* Fiber.interrupt(idle).pipe(Effect.ignore);
+          }
+          yield* Scope.close(processScope, Exit.void);
+        }),
+      );
 
-  const retire = Effect.fn("SharedAcpProcessPool.retire")(function* (
-    error: EffectAcpErrors.AcpError,
-  ) {
-    yield* clearIdleFiber(sharedProcess);
-    stopper.beginTeardown();
-    yield* recordTermination(error);
-    yield* child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
-    yield* closeProcess();
-  });
+    const retire = Effect.fn("SharedAcpProcessPool.retire")(function* (
+      error: EffectAcpErrors.AcpError,
+    ) {
+      yield* clearIdleFiber(sharedProcess);
+      stopper.beginTeardown();
+      yield* recordTermination(error);
+      yield* child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
+      yield* closeProcess();
+    });
 
-  const sharedProcess: SharedAcpProcess = {
-    poolKey,
-    scope: processScope,
-    acp,
-    initializeResult,
-    terminationErrorRef,
-    stderrTailRef,
-    stderrDrained,
-    homeDirectory,
-    leases,
-    leasesBySessionId,
-    mcpConnections,
-    pendingMetadata,
-    idleCloseMs: options.sharedProcessIdleMs ?? DEFAULT_SHARED_IDLE_CLOSE_MS,
-    retire,
-    closeProcess,
-    enrichProcessExitWithStderr,
-    idleFiber: undefined,
-    closed: false,
-    authenticated: false,
-    authLock,
-  };
-  slot.process = sharedProcess;
-  return { _tag: "Ready", process: sharedProcess } as const;
+    const sharedProcess: SharedAcpProcess = {
+      poolKey,
+      scope: processScope,
+      acp,
+      initializeResult,
+      terminationErrorRef,
+      stderrTailRef,
+      stderrDrained,
+      homeDirectory,
+      leases,
+      leasesBySessionId,
+      mcpConnections,
+      requestOwners,
+      pendingMetadata,
+      idleCloseMs: options.sharedProcessIdleMs ?? DEFAULT_SHARED_IDLE_CLOSE_MS,
+      retire,
+      closeProcess,
+      enrichProcessExitWithStderr,
+      idleFiber: undefined,
+      pendingAcquires: 0,
+      closed: false,
+      authenticated: false,
+      authLock,
+    };
+    slot.process = sharedProcess;
+    published = true;
+    return { _tag: "Ready", process: sharedProcess } as const;
+  }).pipe(Effect.onExit(() => (published ? Effect.void : Scope.close(processScope, Exit.void))));
 });
 
 /**
@@ -852,48 +946,94 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
 
     let proc: SharedAcpProcess | undefined;
     while (proc === undefined) {
-      let slot = activeSlots.get(poolKey);
-      let isCreator = false;
-      if (slot === undefined) {
-        slot = {
-          poolKey,
-          ready: Deferred.makeUnsafe(),
-          process: undefined,
-        };
-        activeSlots.set(poolKey, slot);
-        isCreator = true;
+      const acquired = yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          let slot = activeSlots.get(poolKey);
+          let isCreator = false;
+          if (slot === undefined) {
+            slot = {
+              poolKey,
+              ready: Deferred.makeUnsafe(),
+              process: undefined,
+            };
+            activeSlots.set(poolKey, slot);
+            isCreator = true;
+          }
+          if (isCreator) {
+            const outcome = yield* Effect.exit(restore(spawnSharedProcess(poolKey, slot, options)));
+            if (Exit.isFailure(outcome)) {
+              evictSlot(poolKey, slot);
+              if (Cause.hasInterruptsOnly(outcome.cause)) {
+                Deferred.doneUnsafe(slot.ready, Exit.succeed({ _tag: "Retry" as const }));
+              } else {
+                Deferred.doneUnsafe(slot.ready, outcome);
+              }
+              return yield* Effect.failCause(outcome.cause);
+            }
+            Deferred.doneUnsafe(slot.ready, outcome);
+            if (outcome.value._tag === "Unshareable") {
+              return { _tag: "Unshareable" as const };
+            }
+            yield* clearIdleFiber(outcome.value.process);
+            outcome.value.process.pendingAcquires++;
+            return { _tag: "Ready" as const, process: outcome.value.process };
+          }
+          const awaited = yield* restore(Deferred.await(slot.ready));
+          if (awaited._tag === "Retry") {
+            return { _tag: "Retry" as const };
+          }
+          if (awaited._tag === "Unshareable") {
+            return { _tag: "Unshareable" as const };
+          }
+          if (
+            awaited.process.closed ||
+            Option.isSome(yield* Ref.get(awaited.process.terminationErrorRef))
+          ) {
+            evictSlot(poolKey, slot);
+            return { _tag: "Retry" as const };
+          }
+          yield* clearIdleFiber(awaited.process);
+          awaited.process.pendingAcquires++;
+          return { _tag: "Ready" as const, process: awaited.process };
+        }),
+      );
+      if (acquired._tag === "Unshareable") {
+        return Option.none();
       }
-      if (isCreator) {
-        const outcome = yield* Effect.exit(spawnSharedProcess(poolKey, slot, options));
-        if (Exit.isFailure(outcome)) {
-          evictSlot(poolKey, slot);
-          Deferred.doneUnsafe(slot.ready, outcome);
-          return yield* Effect.failCause(outcome.cause);
-        }
-        Deferred.doneUnsafe(slot.ready, outcome);
-        if (outcome.value._tag === "Unshareable") {
-          return Option.none();
-        }
-        proc = outcome.value.process;
-      } else {
-        const awaited = yield* Deferred.await(slot.ready);
-        if (awaited._tag === "Unshareable") {
-          return Option.none();
-        }
-        if (
-          awaited.process.closed ||
-          Option.isSome(yield* Ref.get(awaited.process.terminationErrorRef))
-        ) {
-          evictSlot(poolKey, slot);
-          continue;
-        }
-        proc = awaited.process;
+      if (acquired._tag === "Ready") {
+        proc = acquired.process;
       }
     }
 
-    yield* clearIdleFiber(proc);
     const shared = proc;
-    const leaseScope = yield* Scope.fork(yield* Scope.Scope);
+    let leaseRegistered = false;
+    const scheduleIdleIfEmpty = Effect.gen(function* () {
+      if (shared.leases.size === 0 && shared.pendingAcquires === 0 && !shared.closed) {
+        yield* clearIdleFiber(shared);
+        shared.idleFiber = yield* Effect.sleep(Duration.millis(shared.idleCloseMs)).pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              shared.idleFiber = undefined;
+              return shared.leases.size === 0 && shared.pendingAcquires === 0 && !shared.closed
+                ? shared.closeProcess({ skipIdleInterrupt: true })
+                : Effect.void;
+            }),
+          ),
+          Effect.ignore,
+          Effect.forkDetach,
+        );
+      }
+    });
+    const releasePendingAcquire = () => {
+      if (leaseRegistered) return;
+      leaseRegistered = true;
+      shared.pendingAcquires = Math.max(0, shared.pendingAcquires - 1);
+    };
+    const leaseScope = yield* Scope.fork(yield* Scope.Scope).pipe(
+      Effect.onError(() =>
+        Effect.sync(releasePendingAcquire).pipe(Effect.andThen(scheduleIdleIfEmpty)),
+      ),
+    );
     const eventQueue = yield* Queue.unbounded<AcpSessionRuntimeEvent>();
     const modeStateRef = yield* Ref.make<AcpSessionModeState | undefined>(undefined);
     const configOptionsRef = yield* SubscriptionRef.make(sessionConfigOptionsFromSetup(undefined));
@@ -924,6 +1064,7 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
     const sessionLoadGateRef = yield* Ref.make<Option.Option<SessionLoadGate>>(Option.none());
     const configOptionUpdates = yield* Ref.make(0);
     let ownedSessionId: string | undefined;
+    let provisionalSessionId: string | undefined;
 
     const removeInFlightPrompt = (prompt: AcpActivePrompt) =>
       Ref.update(inFlightPromptsRef, (current) => {
@@ -960,17 +1101,67 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
       yield* options.onTermination?.(error) ?? Effect.void;
     });
 
+    const leaseRunFork = Effect.runForkWith(yield* Effect.context<never>());
     const sessionUpdateQueue = yield* Queue.unbounded<
       | { readonly _tag: "Update"; readonly notification: EffectAcpSchema.SessionNotification }
-      | { readonly _tag: "Barrier"; readonly done: Deferred.Deferred<void> }
+      | {
+          readonly _tag: "Barrier";
+          readonly done: Deferred.Deferred<void, EffectAcpErrors.AcpError>;
+        }
     >();
+    const pendingBarriers = new Set<Deferred.Deferred<void, EffectAcpErrors.AcpError>>();
+    let queuedUpdates = 0;
+    let workerFailure: EffectAcpErrors.AcpError | undefined;
+    const currentWorkerFailure = () => workerFailure;
+
+    const failLeaseWorker = Effect.fn("SharedAcpProcessPool.failLeaseWorker")(function* (
+      error: EffectAcpErrors.AcpError,
+    ) {
+      if (workerFailure !== undefined) return;
+      workerFailure = error;
+      for (const barrier of pendingBarriers) {
+        Deferred.doneUnsafe(barrier, Exit.fail(error));
+      }
+      pendingBarriers.clear();
+      yield* recordLeaseTermination(error);
+      yield* Scope.close(leaseScope, Exit.fail(error)).pipe(Effect.forkDetach, Effect.asVoid);
+    });
+
     const leaseHandlers: LeaseHandlers = {
       sessionUpdate: [],
       enqueueSessionUpdate: (notification) => {
+        if (workerFailure !== undefined) return;
+        if (queuedUpdates >= maxLeaseSessionUpdateQueueSize) {
+          const overflowError = new EffectAcpErrors.AcpTransportError({
+            detail: `Shared ACP session update queue exceeded ${maxLeaseSessionUpdateQueueSize} pending updates.`,
+            cause: undefined,
+          });
+          workerFailure = overflowError;
+          for (const barrier of pendingBarriers) {
+            Deferred.doneUnsafe(barrier, Exit.fail(overflowError));
+          }
+          pendingBarriers.clear();
+          leaseRunFork(
+            recordLeaseTermination(overflowError).pipe(
+              Effect.andThen(Scope.close(leaseScope, Exit.fail(overflowError))),
+              Effect.ignore,
+            ),
+          );
+          return;
+        }
+        queuedUpdates++;
         Queue.offerUnsafe(sessionUpdateQueue, { _tag: "Update", notification });
       },
       extRequest: new Map(),
       extNotification: new Map(),
+      ...(options.onIncomingRequest ? { onIncomingRequest: options.onIncomingRequest } : {}),
+      ...(options.onOutgoingResponse ? { onOutgoingResponse: options.onOutgoingResponse } : {}),
+      ...(options.onOutgoingResponseFailure
+        ? { onOutgoingResponseFailure: options.onOutgoingResponseFailure }
+        : {}),
+      ...(options.onUndecodableNotification
+        ? { onUndecodableNotification: options.onUndecodableNotification }
+        : {}),
       onTermination: recordLeaseTermination,
       ...(options.onStderr ? { onStderr: options.onStderr } : {}),
       ...(options.transformSessionUpdate
@@ -1032,37 +1223,99 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
       );
     leaseHandlers.sessionUpdate.push(internalSessionUpdateHandler);
     yield* Effect.gen(function* () {
-      while (true) {
+      while (workerFailure === undefined) {
         const entry = yield* Queue.take(sessionUpdateQueue);
         if (entry._tag === "Barrier") {
+          pendingBarriers.delete(entry.done);
           yield* Deferred.succeed(entry.done, undefined);
           continue;
         }
-        const transformed = leaseHandlers.transformSessionUpdate
-          ? leaseHandlers.transformSessionUpdate(entry.notification)
-          : entry.notification;
-        for (const handler of leaseHandlers.sessionUpdate) {
-          yield* handler(transformed).pipe(Effect.ignore);
+        queuedUpdates = Math.max(0, queuedUpdates - 1);
+        const stepOutcome = yield* Effect.exit(
+          Effect.gen(function* () {
+            const transformed = leaseHandlers.transformSessionUpdate
+              ? leaseHandlers.transformSessionUpdate(entry.notification)
+              : entry.notification;
+            for (const handler of leaseHandlers.sessionUpdate) {
+              yield* handler(transformed);
+            }
+          }),
+        );
+        if (Exit.isFailure(stepOutcome)) {
+          if (Cause.hasInterruptsOnly(stepOutcome.cause)) return;
+          const handlerError = new EffectAcpErrors.AcpTransportError({
+            detail: "Shared ACP session update handler failed.",
+            cause: Cause.pretty(stepOutcome.cause),
+          });
+          yield* failLeaseWorker(handlerError);
+          return;
         }
       }
     }).pipe(Effect.forkIn(leaseScope, { startImmediately: true }));
     shared.leases.add(leaseHandlers);
+    releasePendingAcquire();
 
-    const drainSessionUpdates = Effect.gen(function* () {
-      if (yield* Ref.get(stoppingRef)) return;
-      const done = yield* Deferred.make<void>();
-      Queue.offerUnsafe(sessionUpdateQueue, { _tag: "Barrier", done });
-      yield* Effect.raceFirst(Deferred.await(done), Deferred.await(leaseClosed));
-    });
+    const drainSessionUpdates: Effect.Effect<void, EffectAcpErrors.AcpError> = Effect.gen(
+      function* () {
+        const failedBefore = currentWorkerFailure();
+        if (failedBefore !== undefined) return yield* failedBefore;
+        if (yield* Ref.get(stoppingRef)) return;
+        const done = yield* Deferred.make<void, EffectAcpErrors.AcpError>();
+        pendingBarriers.add(done);
+        Queue.offerUnsafe(sessionUpdateQueue, { _tag: "Barrier", done });
+        yield* Effect.raceFirst(Deferred.await(done), Deferred.await(leaseClosed));
+        pendingBarriers.delete(done);
+        const failedAfter = currentWorkerFailure();
+        if (failedAfter !== undefined) return yield* failedAfter;
+      },
+    );
 
-    const bindSessionId = (nextSessionId: string) => {
-      if (ownedSessionId !== undefined && ownedSessionId !== nextSessionId) {
-        if (shared.leasesBySessionId.get(ownedSessionId) === leaseHandlers) {
-          shared.leasesBySessionId.delete(ownedSessionId);
-        }
+    const addProvisionalSession = (nextSessionId: string) => {
+      if (
+        provisionalSessionId !== undefined &&
+        provisionalSessionId !== nextSessionId &&
+        provisionalSessionId !== ownedSessionId &&
+        shared.leasesBySessionId.get(provisionalSessionId) === leaseHandlers
+      ) {
+        shared.leasesBySessionId.delete(provisionalSessionId);
+      }
+      provisionalSessionId = nextSessionId;
+      shared.leasesBySessionId.set(nextSessionId, leaseHandlers);
+    };
+
+    const clearProvisionalSession = (sessionId: string) => {
+      if (provisionalSessionId === sessionId) {
+        provisionalSessionId = undefined;
+      }
+      if (
+        ownedSessionId !== sessionId &&
+        shared.leasesBySessionId.get(sessionId) === leaseHandlers
+      ) {
+        shared.leasesBySessionId.delete(sessionId);
+      }
+    };
+
+    const commitSessionId = (nextSessionId: string): string | undefined => {
+      const previousSessionId = ownedSessionId;
+      if (
+        provisionalSessionId !== undefined &&
+        provisionalSessionId !== nextSessionId &&
+        provisionalSessionId !== previousSessionId &&
+        shared.leasesBySessionId.get(provisionalSessionId) === leaseHandlers
+      ) {
+        shared.leasesBySessionId.delete(provisionalSessionId);
+      }
+      provisionalSessionId = undefined;
+      if (
+        previousSessionId !== undefined &&
+        previousSessionId !== nextSessionId &&
+        shared.leasesBySessionId.get(previousSessionId) === leaseHandlers
+      ) {
+        shared.leasesBySessionId.delete(previousSessionId);
       }
       ownedSessionId = nextSessionId;
       shared.leasesBySessionId.set(nextSessionId, leaseHandlers);
+      return previousSessionId;
     };
 
     yield* Scope.addFinalizer(
@@ -1070,7 +1323,17 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
       Effect.gen(function* () {
         yield* Ref.set(stoppingRef, true);
         yield* Deferred.succeed(leaseClosed, undefined);
+        for (const barrier of pendingBarriers) {
+          Deferred.doneUnsafe(
+            barrier,
+            workerFailure !== undefined ? Exit.fail(workerFailure) : Exit.void,
+          );
+        }
+        pendingBarriers.clear();
         const sessionToClose = ownedSessionId;
+        const provisionalToClear = provisionalSessionId;
+        ownedSessionId = undefined;
+        provisionalSessionId = undefined;
         if (
           sessionToClose !== undefined &&
           !shared.closed &&
@@ -1096,22 +1359,20 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
         ) {
           shared.leasesBySessionId.delete(sessionToClose);
         }
+        if (
+          provisionalToClear !== undefined &&
+          shared.leasesBySessionId.get(provisionalToClear) === leaseHandlers
+        ) {
+          shared.leasesBySessionId.delete(provisionalToClear);
+        }
         for (const [connId, owner] of shared.mcpConnections) {
           if (owner === leaseHandlers) shared.mcpConnections.delete(connId);
         }
-        shared.leases.delete(leaseHandlers);
-        if (shared.leases.size === 0 && !shared.closed) {
-          yield* clearIdleFiber(shared);
-          shared.idleFiber = yield* Effect.sleep(Duration.millis(shared.idleCloseMs)).pipe(
-            Effect.andThen(
-              Effect.suspend(() =>
-                shared.leases.size === 0 && !shared.closed ? shared.closeProcess() : Effect.void,
-              ),
-            ),
-            Effect.ignore,
-            Effect.forkDetach,
-          );
+        for (const [reqId, owner] of shared.requestOwners) {
+          if (owner === leaseHandlers) shared.requestOwners.delete(reqId);
         }
+        shared.leases.delete(leaseHandlers);
+        yield* scheduleIdleIfEmpty;
       }),
     );
 
@@ -1227,7 +1488,7 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
     ): Effect.Effect<EffectAcpSchema.LoadSessionResponse, EffectAcpErrors.AcpError> =>
       sessionLoadSemaphore.withPermits(1)(
         Effect.gen(function* () {
-          bindSessionId(loadPayload.sessionId);
+          addProvisionalSession(loadPayload.sessionId);
           yield* Ref.set(
             sessionLoadGateRef,
             Option.some({
@@ -1274,6 +1535,9 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
               logRequest({ method: "session/load", payload: loadPayload, status: "failed", cause }),
             ),
           );
+          // Wait for every replayed session/update queued during session/load to run through
+          // handlers before reading replay config options or releasing the replay gate.
+          yield* drainSessionUpdates;
           const gate = yield* Ref.get(sessionLoadGateRef);
           const candidateConfigOptions = Option.isSome(gate)
             ? gate.value.candidateConfigOptions
@@ -1281,7 +1545,10 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
           return response.configOptions == null && candidateConfigOptions !== undefined
             ? { ...response, configOptions: candidateConfigOptions }
             : response;
-        }).pipe(Effect.ensuring(Ref.set(sessionLoadGateRef, Option.none()))),
+        }).pipe(
+          Effect.onError(() => Effect.sync(() => clearProvisionalSession(loadPayload.sessionId))),
+          Effect.ensuring(Ref.set(sessionLoadGateRef, Option.none())),
+        ),
       );
 
     const startOnce = Effect.gen(function* () {
@@ -1364,7 +1631,7 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
         const additionalDirectories = sessionSetupFields(initializeResult);
         if (options.resumeSessionId) {
           sessionId = options.resumeSessionId;
-          bindSessionId(sessionId);
+          addProvisionalSession(sessionId);
           if (
             initializeResult.agentCapabilities?.loadSession === true &&
             options.resumeMethod !== "resume"
@@ -1387,14 +1654,19 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
               "session/resume",
               resumePayload,
               withStartupTimeout("session/resume", shared.acp.agent.resumeSession(resumePayload)),
+            ).pipe(
+              Effect.tap(() => drainSessionUpdates),
+              Effect.onError(() => Effect.sync(() => clearProvisionalSession(sessionId))),
             );
           } else {
+            clearProvisionalSession(sessionId);
             return yield* new EffectAcpErrors.AcpRequestError({
               code: -32601,
               method: options.resumeMethod === "resume" ? "session/resume" : "session/load",
               errorMessage: "ACP agent does not advertise session/load or session/resume support",
             });
           }
+          commitSessionId(sessionId);
         } else {
           const createPayload = {
             cwd: options.cwd,
@@ -1407,7 +1679,7 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
             withStartupTimeout("session/new", shared.acp.agent.createSession(createPayload)),
           );
           sessionId = created.sessionId;
-          bindSessionId(sessionId);
+          commitSessionId(sessionId);
           sessionSetupResult = created;
         }
         return { sessionId, sessionSetupResult };
@@ -1500,8 +1772,7 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
         | EffectAcpSchema.ResumeSessionResponse,
     ): Effect.fn.Return<AcpSessionRuntimeStartResult, EffectAcpErrors.AcpError> {
       const current = yield* getStartedState;
-      const previousSessionId = ownedSessionId;
-      bindSessionId(sessionId);
+      const previousSessionId = commitSessionId(sessionId);
       if (previousSessionId !== undefined && previousSessionId !== sessionId) {
         yield* shared.acp.agent
           .closeSession({ sessionId: previousSessionId })
@@ -1646,7 +1917,7 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
 
     const drainEvents = Effect.gen(function* () {
       if (yield* Ref.get(stoppingRef)) return;
-      yield* drainSessionUpdates;
+      yield* drainSessionUpdates.pipe(Effect.ignore);
       const acknowledge = yield* Deferred.make<void>();
       yield* notificationSemaphore.withPermit(
         Queue.offer(eventQueue, { _tag: "EventStreamBarrier", acknowledge }),
@@ -1661,8 +1932,14 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
         Effect.tap(() => drainSessionUpdates),
         Effect.catchCauseIf(
           (cause) => options.cancelBehavior !== "wait-for-prompt" && Cause.hasInterruptsOnly(cause),
-          () =>
-            Effect.succeed({ stopReason: "cancelled" } satisfies EffectAcpSchema.PromptResponse),
+          () => {
+            const failed = currentWorkerFailure();
+            return failed !== undefined
+              ? Effect.fail(failed)
+              : Effect.succeed({
+                  stopReason: "cancelled",
+                } satisfies EffectAcpSchema.PromptResponse);
+          },
         ),
       );
 
@@ -1916,7 +2193,7 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
       resumeSession: (sessionId, activationOptions) =>
         start.pipe(
           Effect.flatMap((started) => {
-            bindSessionId(sessionId);
+            addProvisionalSession(sessionId);
             const requestPayload = {
               sessionId,
               cwd: options.cwd,
@@ -1927,6 +2204,9 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
               "session/resume",
               requestPayload,
               shared.acp.agent.resumeSession(requestPayload),
+            ).pipe(
+              Effect.tap(() => drainSessionUpdates),
+              Effect.onError(() => Effect.sync(() => clearProvisionalSession(sessionId))),
             );
           }),
           Effect.flatMap((response) => adoptSession(sessionId, response)),

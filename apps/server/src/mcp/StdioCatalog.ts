@@ -12,11 +12,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import { Catalog, type Connect, makeStdioRoute, type StdioServer } from "./StdioMcp.ts";
-import {
-  isBrowserMcpTransport,
-  makePooledStdioConnect,
-  shouldPoolStdioServer,
-} from "./StdioMcpPool.ts";
+import { makePooledStdioConnect, shouldPoolStdioServer } from "./StdioMcpPool.ts";
 
 const stringify = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const decodeCatalog = Schema.decodeUnknownEffect(
@@ -140,14 +136,13 @@ export const openCatalogRoute = Effect.fn("StdioCatalog.openCatalogRoute")(funct
       if (marker === expected) marker = undefined;
     }
   }, catalogWrites.withPermits(1));
+  const restartSafe = shouldPoolStdioServer(transport, catalog);
   const pooled =
-    input.poolKey !== undefined && shouldPoolStdioServer(transport, catalog)
+    input.poolKey !== undefined && restartSafe
       ? makePooledStdioConnect(input.poolKey, input.connectPooled ?? connect)
       : connect;
   const effectiveIdleRestMs =
-    input.idleRestMs !== undefined && !isBrowserMcpTransport(transport)
-      ? input.idleRestMs
-      : undefined;
+    input.idleRestMs !== undefined && restartSafe ? input.idleRestMs : undefined;
   return yield* makeStdioRoute(
     server,
     (push) =>

@@ -52,6 +52,7 @@ interface PooledLease {
   readonly id: number;
   readonly push: (message: Message) => void;
   readonly pendingIds: Map<string | number, string>;
+  readonly subscriptionIds: Map<string | number, string>;
   closed: boolean;
 }
 
@@ -102,6 +103,7 @@ function disposeEntry(entry: PooledEntry): void {
   for (const lease of entry.leases) {
     lease.closed = true;
     lease.pendingIds.clear();
+    lease.subscriptionIds.clear();
   }
   entry.leases.clear();
   conn?.close();
@@ -166,6 +168,7 @@ export function makePooledStdioConnect(
       id: nextLeaseId++,
       push,
       pendingIds: new Map(),
+      subscriptionIds: new Map(),
       closed: false,
     };
     activeEntry.leases.add(lease);
@@ -176,6 +179,27 @@ export function makePooledStdioConnect(
       if (activeEntry.starting) return activeEntry.starting;
       const startPromise = Promise.resolve(
         rawConnect((notification) => {
+          const meta = Predicate.isReadonlyObject(notification.params?._meta)
+            ? notification.params._meta
+            : undefined;
+          const wireSubId = meta?.["io.modelcontextprotocol/subscriptionId"];
+          if (typeof wireSubId === "string") {
+            for (const member of activeEntry.leases) {
+              if (member.closed) continue;
+              for (const [origId, mapped] of member.subscriptionIds) {
+                if (mapped === wireSubId) {
+                  member.push({
+                    ...notification,
+                    params: {
+                      ...notification.params,
+                      _meta: { ...meta, "io.modelcontextprotocol/subscriptionId": origId },
+                    },
+                  });
+                  return;
+                }
+              }
+            }
+          }
           for (const member of activeEntry.leases) {
             if (!member.closed) member.push(notification);
           }
@@ -231,23 +255,61 @@ export function makePooledStdioConnect(
     };
 
     const runDiscover = async (message: Message, signal?: AbortSignal): Promise<Message> => {
+      if (signal?.aborted) {
+        return withMessageId(
+          { jsonrpc: "2.0", error: { code: -32800, message: "MCP request cancelled." } },
+          message.id,
+        );
+      }
       const conn = await ensureConnection();
       if (activeEntry.discoverReply !== undefined) {
         return withMessageId(activeEntry.discoverReply, message.id);
       }
       if (!activeEntry.discoverPromise) {
-        activeEntry.discoverPromise = conn
-          .ask({ ...message, id: "__pool_discover__" }, signal)
+        // Shared discovery has its own lifetime so one caller's abort cannot poison siblings.
+        const sharedDiscover = conn
+          .ask({ ...message, id: "__pool_discover__" })
           .then((reply) => {
-            activeEntry.discoverReply = reply;
+            if (reply.error === undefined && reply.result !== undefined) {
+              activeEntry.discoverReply = reply;
+            } else if (activeEntry.discoverPromise === sharedDiscover) {
+              activeEntry.discoverPromise = undefined;
+            }
             return reply;
           })
           .catch((error) => {
-            activeEntry.discoverPromise = undefined;
+            if (activeEntry.discoverPromise === sharedDiscover) {
+              activeEntry.discoverPromise = undefined;
+            }
             throw error;
           });
+        activeEntry.discoverPromise = sharedDiscover;
       }
-      const reply = await activeEntry.discoverPromise;
+      const promise = activeEntry.discoverPromise;
+      const reply = await (signal === undefined
+        ? promise
+        : new Promise<Message>((resolve, reject) => {
+            const onAbort = () =>
+              resolve({
+                jsonrpc: "2.0",
+                error: { code: -32800, message: "MCP request cancelled." },
+              });
+            if (signal.aborted) {
+              onAbort();
+              return;
+            }
+            signal.addEventListener("abort", onAbort, { once: true });
+            promise.then(
+              (value) => {
+                signal.removeEventListener("abort", onAbort);
+                resolve(value);
+              },
+              (error) => {
+                signal.removeEventListener("abort", onAbort);
+                reject(error);
+              },
+            );
+          }));
       return withMessageId(reply, message.id);
     };
 
@@ -259,12 +321,19 @@ export function makePooledStdioConnect(
         // The pool sends notifications/initialized once when initializing the shared child.
         return;
       }
+      if (message.method === "subscriptions/listen" && message.id !== undefined) {
+        const wireId = namespaceId(message.id);
+        lease.subscriptionIds.set(message.id, wireId);
+        conn.send({ ...message, id: wireId });
+        return;
+      }
       if (message.method === "notifications/cancelled") {
         const origId = message.params?.requestId;
         if (typeof origId === "string" || typeof origId === "number") {
-          const mapped = lease.pendingIds.get(origId);
+          const mapped = lease.pendingIds.get(origId) ?? lease.subscriptionIds.get(origId);
           if (mapped !== undefined) {
             lease.pendingIds.delete(origId);
+            lease.subscriptionIds.delete(origId);
             conn.send({
               ...message,
               params: { ...message.params, requestId: mapped },
@@ -319,8 +388,16 @@ export function makePooledStdioConnect(
             params: { requestId: wireId },
           });
         }
+        for (const wireId of lease.subscriptionIds.values()) {
+          conn.send({
+            jsonrpc: "2.0",
+            method: "notifications/cancelled",
+            params: { requestId: wireId },
+          });
+        }
       }
       lease.pendingIds.clear();
+      lease.subscriptionIds.clear();
       activeEntry.leases.delete(lease);
       if (activeEntry.leases.size === 0) {
         scheduleEntryIdle(activeEntry);

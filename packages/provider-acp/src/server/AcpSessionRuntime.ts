@@ -151,6 +151,8 @@ export interface AcpSessionRuntimeOptions {
   readonly sharedProcessPoolKey?: string;
   /** Idle timeout in milliseconds before a shared ACP process with zero leases exits. */
   readonly sharedProcessIdleMs?: number;
+  /** Optional hook invoked right before spawning a fresh physical shared ACP child process. */
+  readonly onBeforeSharedSpawn?: () => Effect.Effect<void>;
 }
 
 export interface AcpSessionRequestLogEvent {

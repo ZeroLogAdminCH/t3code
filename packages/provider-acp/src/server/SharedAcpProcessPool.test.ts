@@ -1,13 +1,24 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as AcpSessionRuntime from "./AcpSessionRuntime.ts";
 import { closeSharedAcpProcesses } from "./SharedAcpProcessPool.ts";
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const makeMockAgentScript = (supportsClose: boolean) => `
 const rl = require("node:readline").createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -219,4 +230,319 @@ it.effect("falls back to dedicated processes when agent does not advertise sessi
       yield* closeSharedAcpProcesses("pool-noclose");
     }
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+const makeAdvancedMockAgentScript = () => `
+const rl = require("node:readline").createInterface({ input: process.stdin, crlfDelay: Infinity });
+let nextSession = 0;
+let nextAgentReq = 0;
+const sessions = new Map();
+const closedSessions = [];
+const pendingPerm = new Map();
+const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === undefined) {
+    const waiter = pendingPerm.get(msg.id);
+    if (waiter) {
+      pendingPerm.delete(msg.id);
+      waiter(msg);
+    }
+    return;
+  }
+  if (msg.method === "initialize") {
+    const initDelay = Number(process.env.MOCK_INIT_DELAY_MS || "0");
+    setTimeout(() => {
+      send({
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: true,
+            sessionCapabilities: { close: {}, resume: {} },
+          },
+          agentInfo: { name: "mock-acp-adv", version: String(process.pid) },
+        },
+      });
+    }, initDelay);
+    return;
+  }
+  if (msg.method === "session/new") {
+    const sessionId = "sess-" + process.pid + "-" + (++nextSession);
+    sessions.set(sessionId, { cwd: msg.params.cwd });
+    send({ id: msg.id, result: { sessionId } });
+    return;
+  }
+  if (msg.method === "session/load") {
+    const sessionId = msg.params.sessionId;
+    if (sessionId === "fail-load") {
+      send({ id: msg.id, error: { code: -32001, message: "load failed" } });
+      return;
+    }
+    sessions.set(sessionId, { cwd: msg.params.cwd });
+    for (let i = 1; i <= 5; i++) {
+      send({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "replay-" + i },
+          },
+        },
+      });
+    }
+    send({ id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "session/resume") {
+    const sessionId = msg.params.sessionId;
+    if (sessionId === "fail-resume") {
+      send({ id: msg.id, error: { code: -32001, message: "resume failed" } });
+      return;
+    }
+    sessions.set(sessionId, { cwd: msg.params.cwd });
+    send({ id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "session/close") {
+    sessions.delete(msg.params.sessionId);
+    closedSessions.push(msg.params.sessionId);
+    send({ id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sessionId = msg.params.sessionId;
+    const text = msg.params.prompt?.[0]?.text ?? "";
+    if (text === "ASK_PERM") {
+      const reqId = "perm-" + (++nextAgentReq);
+      pendingPerm.set(reqId, () => {
+        send({ id: msg.id, result: { stopReason: "end_turn" } });
+      });
+      send({
+        id: reqId,
+        method: "session/request_permission",
+        params: {
+          sessionId,
+          toolCall: { toolCallId: "tc-1", title: "Run tool" },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+        },
+      });
+      return;
+    }
+    if (text === "CHECK_CLOSED") {
+      send({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "closed:" + closedSessions.join(",") },
+          },
+        },
+      });
+      send({ id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    send({
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "ok:" + text },
+        },
+      },
+    });
+    send({ id: msg.id, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (msg.id !== undefined) send({ id: msg.id, result: {} });
+});
+`;
+
+it.effect("reaps idle shared ACP processes after idle deadline without self-interruption", () =>
+  Effect.gen(function* () {
+    const script = makeAdvancedMockAgentScript();
+    const scope = yield* Scope.make();
+    let pid = 0;
+    try {
+      const rt = yield* AcpSessionRuntime.make({
+        spawn: { command: process.execPath, args: ["-e", script] },
+        cwd: "/tmp/idle-reap",
+        clientInfo: { name: "t3-test", version: "0.0.1" },
+        sharedProcessPoolKey: "pool-idle-reap",
+        sharedProcessIdleMs: 40,
+      }).pipe(Effect.provideService(Scope.Scope, scope));
+      const started = yield* rt.start();
+      pid = Number(started.initializeResult.agentInfo?.version);
+      assert.isTrue(Number.isInteger(pid) && pid > 0);
+      yield* Scope.close(scope, Exit.void);
+
+      yield* TestClock.adjust("50 millis");
+      yield* Effect.promise(() =>
+        expect.poll(() => isPidAlive(pid), { timeout: 2_000 }).toBe(false),
+      );
+    } finally {
+      yield* Scope.close(scope, Exit.void);
+      yield* closeSharedAcpProcesses("pool-idle-reap");
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("recovers cleanly when the creator acquisition is interrupted during initialization", () =>
+  Effect.gen(function* () {
+    const script = makeAdvancedMockAgentScript();
+    const scopeA = yield* Scope.make();
+    const scopeB = yield* Scope.make();
+    const scopeC = yield* Scope.make();
+    try {
+      const spawnStarted = yield* Deferred.make<void>();
+      const opts = (
+        cwd: string,
+        markStart = false,
+      ): AcpSessionRuntime.AcpSessionRuntimeOptions => ({
+        spawn: {
+          command: process.execPath,
+          args: ["-e", script],
+          env: { MOCK_INIT_DELAY_MS: "150" },
+        },
+        cwd,
+        clientInfo: { name: "t3-test", version: "0.0.1" },
+        sharedProcessPoolKey: "pool-interrupt-init",
+        sharedProcessIdleMs: 50,
+        ...(markStart
+          ? {
+              onBeforeSharedSpawn: () =>
+                Deferred.succeed(spawnStarted, undefined).pipe(Effect.asVoid),
+            }
+          : {}),
+      });
+      const fiberA = yield* AcpSessionRuntime.make(opts("/tmp/int-a", true)).pipe(
+        Effect.provideService(Scope.Scope, scopeA),
+        Effect.forkChild,
+      );
+      yield* Deferred.await(spawnStarted);
+      const fiberB = yield* AcpSessionRuntime.make(opts("/tmp/int-b")).pipe(
+        Effect.provideService(Scope.Scope, scopeB),
+        Effect.forkChild,
+      );
+      yield* Effect.yieldNow;
+      yield* Fiber.interrupt(fiberA);
+
+      const rtB = yield* Fiber.join(fiberB);
+      const startedB = yield* rtB.start();
+      const rtC = yield* AcpSessionRuntime.make(opts("/tmp/int-c")).pipe(
+        Effect.provideService(Scope.Scope, scopeC),
+      );
+      const startedC = yield* rtC.start();
+      assert.equal(
+        startedB.initializeResult.agentInfo?.version,
+        startedC.initializeResult.agentInfo?.version,
+      );
+    } finally {
+      yield* Scope.close(scopeA, Exit.void);
+      yield* Scope.close(scopeB, Exit.void);
+      yield* Scope.close(scopeC, Exit.void);
+      yield* closeSharedAcpProcesses("pool-interrupt-init");
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "drains replay updates before loadSession returns, switches sessions without leaking or corrupting ownership, routes response acks to the originating lease, and fails cleanly on handler defects",
+  () =>
+    Effect.gen(function* () {
+      const script = makeAdvancedMockAgentScript();
+      const scopeA = yield* Scope.make();
+      const scopeB = yield* Scope.make();
+      const scopeDefect = yield* Scope.make();
+      try {
+        const acksA: Array<string> = [];
+        const acksB: Array<string> = [];
+        const makeOpts = (
+          cwd: string,
+          acks: Array<string>,
+        ): AcpSessionRuntime.AcpSessionRuntimeOptions => ({
+          spawn: { command: process.execPath, args: ["-e", script] },
+          cwd,
+          clientInfo: { name: "t3-test", version: "0.0.1" },
+          sharedProcessPoolKey: "pool-adv-checks",
+          sharedProcessIdleMs: 50,
+          onOutgoingResponse: (requestId) =>
+            Effect.sync(() => {
+              acks.push(requestId);
+            }),
+        });
+
+        const rtA = yield* AcpSessionRuntime.make(makeOpts("/tmp/adv-a", acksA)).pipe(
+          Effect.provideService(Scope.Scope, scopeA),
+        );
+        const rtB = yield* AcpSessionRuntime.make(makeOpts("/tmp/adv-b", acksB)).pipe(
+          Effect.provideService(Scope.Scope, scopeB),
+        );
+
+        const replayed: Array<string> = [];
+        yield* rtA.handleSessionUpdate((n) =>
+          Effect.yieldNow.pipe(
+            Effect.andThen(Effect.yieldNow),
+            Effect.andThen(
+              Effect.sync(() => {
+                if (
+                  n.update.sessionUpdate === "agent_message_chunk" &&
+                  n.update.content.type === "text"
+                ) {
+                  replayed.push(n.update.content.text);
+                }
+              }),
+            ),
+          ),
+        );
+        yield* rtB.handleRequestPermission(() =>
+          Effect.succeed({ outcome: { outcome: "selected", optionId: "allow" } }),
+        );
+
+        const startedA = yield* rtA.start();
+        yield* rtB.start();
+
+        // 1) Failed loadSession must preserve previous session ownership.
+        const failedLoad = yield* Effect.exit(rtA.loadSession("fail-load"));
+        assert.isTrue(Exit.isFailure(failedLoad));
+        replayed.length = 0;
+        yield* rtA.prompt({ prompt: [{ type: "text", text: "still-a" }] });
+        assert.deepEqual(replayed, ["ok:still-a"]);
+
+        // 2) Successful loadSession must drain all 5 replay updates BEFORE returning
+        //    AND close the previous session.
+        replayed.length = 0;
+        yield* rtA.loadSession("loaded-sess-2");
+        assert.deepEqual(replayed, ["replay-1", "replay-2", "replay-3", "replay-4", "replay-5"]);
+
+        replayed.length = 0;
+        yield* rtA.prompt({ prompt: [{ type: "text", text: "CHECK_CLOSED" }] });
+        assert.isTrue(replayed[0]?.includes(startedA.sessionId));
+
+        // 3) Native response acknowledgement must route to lease B (not creator lease A).
+        yield* rtB.prompt({ prompt: [{ type: "text", text: "ASK_PERM" }] });
+        assert.lengthOf(acksA, 0);
+        assert.lengthOf(acksB, 1);
+
+        // 4) Defective session update handler must fail prompt cleanly instead of hanging.
+        const rtDefect = yield* AcpSessionRuntime.make(makeOpts("/tmp/adv-c", [])).pipe(
+          Effect.provideService(Scope.Scope, scopeDefect),
+        );
+        yield* rtDefect.handleSessionUpdate(() => Effect.die(new Error("boom handler defect")));
+        yield* rtDefect.start();
+        const defectOutcome = yield* Effect.exit(
+          rtDefect.prompt({ prompt: [{ type: "text", text: "TRIGGER_DEFECT" }] }),
+        );
+        assert.isTrue(Exit.isFailure(defectOutcome));
+      } finally {
+        yield* Scope.close(scopeA, Exit.void);
+        yield* Scope.close(scopeB, Exit.void);
+        yield* Scope.close(scopeDefect, Exit.void);
+        yield* closeSharedAcpProcesses("pool-adv-checks");
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -787,7 +787,15 @@ export const AntigravityDriver: ProviderDriver<
         spawn,
         profileMcpNames,
         ...(runtimeInput.onAuthorizationUrl === undefined
-          ? { sharedProcessPoolKey: `antigravity:${instanceId}` }
+          ? {
+              sharedProcessPoolKey: `antigravity:${instanceId}`,
+              ...(profileMcpLogFile === undefined
+                ? {}
+                : {
+                    onBeforeSharedSpawn: () =>
+                      fileSystem.remove(profileMcpLogFile, { force: true }).pipe(Effect.ignore),
+                  }),
+            }
           : {}),
       });
       const startCompatible = Effect.fn("AntigravityDriver.startCompatible")(function* () {

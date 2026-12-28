@@ -1,5 +1,7 @@
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import { type Catalog, type Connection, makeStdioRoute, type Message } from "./StdioMcp.ts";
@@ -10,6 +12,8 @@ import {
   makePooledStdioConnect,
   shouldPoolStdioServer,
 } from "./StdioMcpPool.ts";
+
+const makeAbortController = () => new AbortController();
 
 const makeFakeConnection = (counters: {
   starts: number;
@@ -225,5 +229,174 @@ it.effect("rests idle non-browser makeStdioRoute child processes and restarts on
     assert.equal(starts, 2);
     route.close();
     assert.equal(closes, 2);
+  }),
+);
+
+it.effect(
+  "does not poison shared server/discover when first caller cancels and preserves subscription cancellation",
+  () =>
+    Effect.gen(function* () {
+      closeAllPooledStdioConnections();
+      const sent: Array<Message> = [];
+      let discoverCalls = 0;
+      const discoverGate = Promise.withResolvers<Message>();
+      const rawConnect = () => {
+        let closed = false;
+        return {
+          get closed() {
+            return closed;
+          },
+          close() {
+            closed = true;
+          },
+          send(msg: Message) {
+            sent.push(msg);
+          },
+          initialize: async () => ({ capabilities: { tools: {} } }),
+          ask: async (msg: Message, signal?: AbortSignal): Promise<Message> => {
+            if (msg.method === "server/discover") {
+              discoverCalls++;
+              if (signal?.aborted) {
+                return {
+                  jsonrpc: "2.0",
+                  ...(msg.id === undefined ? {} : { id: msg.id }),
+                  error: { code: -32800, message: "cancelled" },
+                };
+              }
+              return discoverGate.promise;
+            }
+            return {
+              jsonrpc: "2.0",
+              ...(msg.id === undefined ? {} : { id: msg.id }),
+              result: {},
+            };
+          },
+        } satisfies Connection;
+      };
+
+      const connectA = makePooledStdioConnect("pool-discover-sub", rawConnect, 0);
+      const connectB = makePooledStdioConnect("pool-discover-sub", rawConnect, 0);
+      const leaseA = yield* Effect.promise(() => Promise.resolve(connectA(() => {})));
+      const leaseB = yield* Effect.promise(() => Promise.resolve(connectB(() => {})));
+
+      const acA = makeAbortController();
+      const pA = leaseA.ask({ id: "d-a", method: "server/discover" }, acA.signal);
+      const pB = leaseB.ask({ id: "d-b", method: "server/discover" });
+      acA.abort();
+
+      const resA = yield* Effect.promise(() => pA);
+      assert.equal(resA.error?.code, -32800);
+
+      discoverGate.resolve({
+        jsonrpc: "2.0",
+        id: "__pool_discover__",
+        result: { supportedVersions: ["2025-11-25"], capabilities: {} },
+      });
+      const resB = yield* Effect.promise(() => pB);
+      assert.equal(resB.error, undefined);
+      assert.deepEqual(resB.result?.supportedVersions, ["2025-11-25"]);
+
+      // Retry by caller A receives the cached healthy discovery result.
+      const resA2 = yield* Effect.promise(() =>
+        leaseA.ask({ id: "d-a2", method: "server/discover" }),
+      );
+      assert.equal(resA2.error, undefined);
+      assert.equal(discoverCalls, 1);
+
+      // subscriptions/listen IDs must be namespaced and cancelled explicitly or on lease close.
+      leaseA.send({ jsonrpc: "2.0", id: "sub-1", method: "subscriptions/listen", params: {} });
+      leaseB.send({ jsonrpc: "2.0", id: "sub-1", method: "subscriptions/listen", params: {} });
+      const listenA = sent.find((m) => m.method === "subscriptions/listen");
+      const listenB = sent.findLast((m) => m.method === "subscriptions/listen");
+      assert.isDefined(listenA?.id);
+      assert.isDefined(listenB?.id);
+      assert.notEqual(listenA?.id, listenB?.id);
+
+      leaseA.send({
+        jsonrpc: "2.0",
+        method: "notifications/cancelled",
+        params: { requestId: "sub-1" },
+      });
+      const cancelA = sent.find(
+        (m) => m.method === "notifications/cancelled" && m.params?.requestId === listenA?.id,
+      );
+      assert.isDefined(cancelA);
+
+      leaseB.close();
+      const cancelB = sent.find(
+        (m) => m.method === "notifications/cancelled" && m.params?.requestId === listenB?.id,
+      );
+      assert.isDefined(cancelB);
+
+      leaseA.close();
+      closeAllPooledStdioConnections();
+    }),
+);
+
+it.effect("does not idle-rest makeStdioRoute while a persistent SSE listener is active", () =>
+  Effect.gen(function* () {
+    let closes = 0;
+    const route = yield* makeStdioRoute(
+      {
+        name: "events",
+        transport: { type: "stdio", command: "node", args: ["events-mcp.js"], env: [] },
+      },
+      () => {
+        let closed = false;
+        return {
+          get closed() {
+            return closed;
+          },
+          close() {
+            if (closed) return;
+            closed = true;
+            closes++;
+          },
+          send() {},
+          initialize: async () => ({ capabilities: { tools: {} } }),
+          ask: async (msg): Promise<Message> => ({
+            jsonrpc: "2.0",
+            ...(msg.id === undefined ? {} : { id: msg.id }),
+            result: { capabilities: { tools: {} } },
+          }),
+        };
+      },
+      {
+        handshake: { capabilities: { tools: {} } },
+        stateless: false,
+        pages: { '["tools/list",null]': { result: { tools: [{ name: "watch" }] } } },
+      },
+      () => "session-listen-test",
+      Effect.void,
+      30_000,
+      undefined,
+      false,
+      5_000,
+    );
+    const enc = (body: object) => new TextEncoder().encode(JSON.stringify(body));
+    const init = yield* route.handle(
+      "POST",
+      undefined,
+      enc({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+    );
+    const sid = init.headers["mcp-session-id"];
+    yield* route.handle("POST", sid, enc({ jsonrpc: "2.0", id: 2, method: "tools/call" }));
+    const sseResponse = yield* route.handle("GET", sid, undefined);
+    assert.equal(sseResponse.status, 200);
+    // Consuming the stream keeps listeners > 0; check directly via listening().
+    const streamBody = sseResponse.body;
+    assert.equal(streamBody._tag, "Stream");
+    const drainSse =
+      streamBody._tag === "Stream"
+        ? Stream.runDrain(streamBody.stream.pipe(Stream.catch(() => Stream.empty)))
+        : Effect.void;
+    const fiber = yield* Effect.forkChild(drainSse);
+    yield* Effect.yieldNow;
+    yield* TestClock.adjust("10 seconds");
+    assert.equal(closes, 0);
+    yield* Fiber.interrupt(fiber);
+    yield* TestClock.adjust("6 seconds");
+    assert.equal(closes, 1);
+    route.close();
   }),
 );
