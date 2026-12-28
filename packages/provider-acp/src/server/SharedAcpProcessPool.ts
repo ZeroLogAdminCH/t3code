@@ -307,6 +307,7 @@ type UnknownExtNotificationHandler = Parameters<
 
 interface LeaseHandlers {
   readonly sessionUpdate: Array<SessionUpdateHandler>;
+  readonly enqueueSessionUpdate: (notification: EffectAcpSchema.SessionNotification) => void;
   requestPermission?: RequestPermissionHandler;
   elicitation?: ElicitationHandler;
   elicitationComplete?: ElicitationCompleteHandler;
@@ -594,9 +595,9 @@ const spawnSharedProcess = Effect.fn("SharedAcpProcessPool.spawnSharedProcess")(
   const leaseForSession = (sessionId: string | undefined): LeaseHandlers | undefined =>
     sessionId === undefined ? undefined : leasesBySessionId.get(sessionId);
 
-  // Demux all agent-to-client notifications and requests strictly by sessionId / connectionId.
+  // Demux all agent-to-client notifications strictly by sessionId without blocking the shared reader.
   yield* acp.handleSessionUpdate((notification) =>
-    Effect.gen(function* () {
+    Effect.sync(() => {
       const lease = leaseForSession(notification.sessionId);
       if (lease === undefined) {
         if (isStartupMetadataUpdate(notification)) {
@@ -605,12 +606,7 @@ const spawnSharedProcess = Effect.fn("SharedAcpProcessPool.spawnSharedProcess")(
         }
         return;
       }
-      const transformed = lease.transformSessionUpdate
-        ? lease.transformSessionUpdate(notification)
-        : notification;
-      for (const handler of lease.sessionUpdate) {
-        yield* handler(transformed);
-      }
+      lease.enqueueSessionUpdate(notification);
     }),
   );
 
@@ -964,8 +960,15 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
       yield* options.onTermination?.(error) ?? Effect.void;
     });
 
+    const sessionUpdateQueue = yield* Queue.unbounded<
+      | { readonly _tag: "Update"; readonly notification: EffectAcpSchema.SessionNotification }
+      | { readonly _tag: "Barrier"; readonly done: Deferred.Deferred<void> }
+    >();
     const leaseHandlers: LeaseHandlers = {
       sessionUpdate: [],
+      enqueueSessionUpdate: (notification) => {
+        Queue.offerUnsafe(sessionUpdateQueue, { _tag: "Update", notification });
+      },
       extRequest: new Map(),
       extNotification: new Map(),
       onTermination: recordLeaseTermination,
@@ -1028,7 +1031,29 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
         }),
       );
     leaseHandlers.sessionUpdate.push(internalSessionUpdateHandler);
+    yield* Effect.gen(function* () {
+      while (true) {
+        const entry = yield* Queue.take(sessionUpdateQueue);
+        if (entry._tag === "Barrier") {
+          yield* Deferred.succeed(entry.done, undefined);
+          continue;
+        }
+        const transformed = leaseHandlers.transformSessionUpdate
+          ? leaseHandlers.transformSessionUpdate(entry.notification)
+          : entry.notification;
+        for (const handler of leaseHandlers.sessionUpdate) {
+          yield* handler(transformed).pipe(Effect.ignore);
+        }
+      }
+    }).pipe(Effect.forkIn(leaseScope, { startImmediately: true }));
     shared.leases.add(leaseHandlers);
+
+    const drainSessionUpdates = Effect.gen(function* () {
+      if (yield* Ref.get(stoppingRef)) return;
+      const done = yield* Deferred.make<void>();
+      Queue.offerUnsafe(sessionUpdateQueue, { _tag: "Barrier", done });
+      yield* Effect.raceFirst(Deferred.await(done), Deferred.await(leaseClosed));
+    });
 
     const bindSessionId = (nextSessionId: string) => {
       if (ownedSessionId !== undefined && ownedSessionId !== nextSessionId) {
@@ -1621,6 +1646,7 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
 
     const drainEvents = Effect.gen(function* () {
       if (yield* Ref.get(stoppingRef)) return;
+      yield* drainSessionUpdates;
       const acknowledge = yield* Deferred.make<void>();
       yield* notificationSemaphore.withPermit(
         Queue.offer(eventQueue, { _tag: "EventStreamBarrier", acknowledge }),
@@ -1632,6 +1658,7 @@ export const acquireSharedRuntime = Effect.fn("SharedAcpProcessPool.acquireShare
       fiber: Fiber.Fiber<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>,
     ) =>
       Fiber.join(fiber).pipe(
+        Effect.tap(() => drainSessionUpdates),
         Effect.catchCauseIf(
           (cause) => options.cancelBehavior !== "wait-for-prompt" && Cause.hasInterruptsOnly(cause),
           () =>

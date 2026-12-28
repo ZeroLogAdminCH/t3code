@@ -4339,15 +4339,27 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       readonly dirTokens: ReadonlyArray<{ readonly dir: string; readonly token: string }>;
       readonly remoteHeadTokens: ReadonlyArray<{ readonly head: string; readonly token: string }>;
       readonly stamp: string;
+      verifiedAtMs: number;
     }
   >();
   const LIVE_STAT_STABILITY_MS = 1_500;
+  const BASE_BRANCH_STAMP_VERIFY_GRACE_MS = 2_000;
   const sha256Hex = (text: string) =>
     Effect.map(digest.digest(Digest.sha256, new TextEncoder().encode(text)), Hex.encode);
   const readBaseBranchInputsStamp = Effect.fn("GitVcsDriverCore.readBaseBranchInputsStamp", {
     attributes: routineSpan,
   })(function* (cwd: string, gitCommonDir: string) {
     const nowMs = yield* Clock.currentTimeMillis;
+    const isLiveClock = nowMs >= 1_000_000_000_000;
+    const cachedStampEarly = baseBranchStampCache.get(gitCommonDir);
+    if (
+      hostPlatform !== "win32" &&
+      isLiveClock &&
+      cachedStampEarly !== undefined &&
+      nowMs - cachedStampEarly.verifiedAtMs < BASE_BRANCH_STAMP_VERIFY_GRACE_MS
+    ) {
+      return cachedStampEarly.stamp;
+    }
     const hostEnv = yield* HostProcess.Environment;
     const envFingerprint = [
       hostEnv.GIT_CONFIG_GLOBAL ?? "",
@@ -4358,19 +4370,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       hostEnv.HOME ?? "",
       hostEnv.XDG_CONFIG_HOME ?? "",
     ].join("\0");
+    // Avoid Effect PlatformError.SystemError allocations on routine ENOENT probes.
     const statInfo = (target: string) =>
-      fileSystem.stat(target).pipe(
-        Effect.map((info) => {
-          const mtimeMs = Option.match(info.mtime, {
-            onNone: () => 0,
-            onSome: (mtime) => mtime.getTime(),
-          });
-          const token = `${Option.getOrElse(info.ino, () => "")}:${info.size}:${mtimeMs}`;
-          const stable = nowMs >= 1_000_000_000_000 && nowMs - mtimeMs >= LIVE_STAT_STABILITY_MS;
-          return { token, stable };
-        }),
-        Effect.catchReason("PlatformError", "NotFound", () =>
-          Effect.succeed({ token: "-", stable: true }),
+      Effect.promise(() =>
+        NodeFS.promises.stat(target).then(
+          (info) => {
+            const mtimeMs = info.mtimeMs;
+            const token = `${info.ino}:${info.size}:${Math.trunc(mtimeMs)}`;
+            const stable = isLiveClock && nowMs - mtimeMs >= LIVE_STAT_STABILITY_MS;
+            return { token, stable };
+          },
+          () => ({ token: "-", stable: true }),
         ),
       );
     const statToken = (target: string) => Effect.map(statInfo(target), ({ token }) => token);
@@ -4470,6 +4480,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             check.stable && check.token === cachedStamp.remoteHeadTokens[index]!.token,
         )
       ) {
+        cachedStamp.verifiedAtMs = nowMs;
         return cachedStamp.stamp;
       }
     }
@@ -4586,6 +4597,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           token: remoteHeadInfo[index]![0].token,
         })),
         stamp,
+        verifiedAtMs: nowMs,
       });
       if (baseBranchStampCache.size > 512) {
         const oldest = baseBranchStampCache.keys().next().value;
