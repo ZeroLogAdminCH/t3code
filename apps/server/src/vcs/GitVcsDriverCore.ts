@@ -1996,7 +1996,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       // A hook can print more than the cap, which must not stop a push.
       const appendTruncationMarker = input.appendTruncationMarker ?? input.pushes ?? false;
 
-      const runGitCommand = Effect.fn("runGitCommand")(function* () {
+      const runGitCommand = Effect.fn("runGitCommand", { attributes: routineSpan })(function* () {
         // With allowNonZeroExit the caller classifies the failure, so it watches the hook itself.
         const prePush =
           input.pushes && !input.allowNonZeroExit ? watchPrePushHook(input.progress) : null;
@@ -3483,22 +3483,122 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }),
     },
   );
+  const LIVE_STAT_STABILITY_MS = 1_500;
+  const gitConfigEnvFingerprint = (hostEnv: NodeJS.ProcessEnv) =>
+    [
+      hostEnv.GIT_CONFIG ?? "",
+      hostEnv.GIT_CONFIG_GLOBAL ?? "",
+      hostEnv.GIT_CONFIG_SYSTEM ?? "",
+      hostEnv.GIT_CONFIG_NOSYSTEM ?? "",
+      hostEnv.GIT_CONFIG_PARAMETERS ?? "",
+      hostEnv.GIT_CONFIG_COUNT ?? "",
+      hostEnv.HOME ?? "",
+      hostEnv.XDG_CONFIG_HOME ?? "",
+    ].join("\0");
+  const defaultGlobalGitConfigFiles = (hostEnv: NodeJS.ProcessEnv): Array<string> => {
+    const files: Array<string> = [];
+    if (hostEnv.GIT_CONFIG_GLOBAL) {
+      files.push(hostEnv.GIT_CONFIG_GLOBAL);
+    } else if (hostEnv.HOME) {
+      files.push(path.join(hostEnv.HOME, ".gitconfig"));
+      const xdg = hostEnv.XDG_CONFIG_HOME || path.join(hostEnv.HOME, ".config");
+      files.push(path.join(xdg, "git", "config"));
+    }
+    if (hostEnv.GIT_CONFIG_SYSTEM) {
+      files.push(hostEnv.GIT_CONFIG_SYSTEM);
+    } else if (hostPlatform !== "win32" && !hostEnv.GIT_CONFIG_NOSYSTEM) {
+      files.push("/etc/gitconfig");
+    }
+    return files;
+  };
+  const statStableInfo = (target: string, nowMs: number, isLiveClock: boolean) =>
+    Effect.promise(() =>
+      NodeFS.promises.stat(target).then(
+        (info) => {
+          const mtimeMs = info.mtimeMs;
+          const token = `${info.ino}:${info.size}:${Math.trunc(mtimeMs)}`;
+          const stable = isLiveClock && nowMs - mtimeMs >= LIVE_STAT_STABILITY_MS;
+          return { token, stable };
+        },
+        () => ({ token: "-", stable: true }),
+      ),
+    );
+
+  const primaryRemoteAbsentCache = new Map<
+    string,
+    {
+      readonly envFingerprint: string;
+      readonly files: ReadonlyArray<{ readonly filePath: string; readonly token: string }>;
+    }
+  >();
   const primaryRemoteExistsCache = yield* Cache.makeWith(
     (gitCommonDir: string) =>
       Effect.gen(function* () {
-        const path = yield* Path.Path;
+        const nowMs = yield* Clock.currentTimeMillis;
+        const isLiveClock = nowMs >= 1_000_000_000_000;
+        const hostEnv = yield* HostProcess.Environment;
+        const envFingerprint = gitConfigEnvFingerprint(hostEnv);
+        const cachedAbsent = primaryRemoteAbsentCache.get(gitCommonDir);
+        if (cachedAbsent !== undefined && cachedAbsent.envFingerprint === envFingerprint) {
+          const checks = yield* Effect.forEach(
+            cachedAbsent.files,
+            ({ filePath }) => statStableInfo(filePath, nowMs, isLiveClock),
+            { concurrency: "unbounded" },
+          );
+          if (
+            checks.every(
+              (check, index) => check.stable && check.token === cachedAbsent.files[index]!.token,
+            )
+          ) {
+            return false;
+          }
+          primaryRemoteAbsentCache.delete(gitCommonDir);
+        }
         const fetchCwd =
           path.basename(gitCommonDir) === ".git" ? path.dirname(gitCommonDir) : gitCommonDir;
-        return yield* executeGit(
+        const exists = yield* executeGit(
           "GitVcsDriver.statusDetails.primaryRemoteExists",
           fetchCwd,
           ["--git-dir", gitCommonDir, "remote"],
           { allowNonZeroExit: true },
         ).pipe(Effect.map((result) => result.exitCode === 0 && result.stdout.length > 0));
+        if (exists) {
+          primaryRemoteAbsentCache.delete(gitCommonDir);
+        } else if (isLiveClock) {
+          const watchedFiles = Array.from(
+            new Set([
+              path.join(gitCommonDir, "config"),
+              path.join(gitCommonDir, "remotes"),
+              path.join(gitCommonDir, "branches"),
+              ...defaultGlobalGitConfigFiles(hostEnv),
+            ]),
+          );
+          const tracked = yield* Effect.forEach(
+            watchedFiles,
+            (filePath) =>
+              Effect.map(statStableInfo(filePath, nowMs, isLiveClock), (info) => ({
+                filePath,
+                ...info,
+              })),
+            { concurrency: "unbounded" },
+          );
+          if (tracked.every((entry) => entry.stable)) {
+            primaryRemoteAbsentCache.set(gitCommonDir, {
+              envFingerprint,
+              files: tracked.map(({ filePath, token }) => ({ filePath, token })),
+            });
+            if (primaryRemoteAbsentCache.size > 512) {
+              const oldest = primaryRemoteAbsentCache.keys().next().value;
+              if (oldest !== undefined) primaryRemoteAbsentCache.delete(oldest);
+            }
+          }
+        }
+        return exists;
       }),
     {
       capacity: 2_048,
-      // A remote added outside T3 Code must show on the next status read, so only a hit is kept.
+      // A remote added outside T3 Code must show on the next status read, so negative results
+      // rely on stat-validated primaryRemoteAbsentCache instead of an unvalidated TTL.
       timeToLive: Exit.match({
         onSuccess: (exists) => (exists ? STATUS_ORIGIN_EXISTS_CACHE_TTL : Duration.zero),
         onFailure: () => Duration.zero,
@@ -3517,8 +3617,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       yield* Cache.invalidate(defaultBranchCache, cacheKey);
       yield* Cache.invalidate(primaryRemoteExistsCache, cacheKey);
       if (commonDir !== null) {
-        baseBranchConfigCache.delete(commonDir);
+        primaryRemoteAbsentCache.delete(commonDir);
         const prefix = `${commonDir}\0`;
+        for (const configKey of baseBranchConfigCache.keys()) {
+          if (configKey === commonDir || configKey.startsWith(prefix)) {
+            baseBranchConfigCache.delete(configKey);
+          }
+        }
         for (const stampKey of baseBranchStampCache.keys()) {
           if (stampKey.startsWith(prefix)) baseBranchStampCache.delete(stampKey);
         }
@@ -4350,25 +4455,95 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       verifiedAtMs: number;
     }
   >();
-  const LIVE_STAT_STABILITY_MS = 1_500;
   const BASE_BRANCH_STAMP_VERIFY_GRACE_MS = 2_000;
   const sha256Hex = (text: string) =>
     Effect.map(digest.digest(Digest.sha256, new TextEncoder().encode(text)), Hex.encode);
+  const readEffectiveGitConfigCached = Effect.fnUntraced(function* (
+    cwd: string,
+    gitCommonDir: string,
+    gitDir?: string | null,
+  ) {
+    const nowMs = yield* Clock.currentTimeMillis;
+    const isLiveClock = nowMs >= 1_000_000_000_000;
+    const hostEnv = yield* HostProcess.Environment;
+    const envFingerprint = gitConfigEnvFingerprint(hostEnv);
+    const configCacheKey = `${gitCommonDir}\0${cwd}`;
+    const cachedConfig = baseBranchConfigCache.get(configCacheKey);
+    if (cachedConfig !== undefined && cachedConfig.envFingerprint === envFingerprint) {
+      const checks = yield* Effect.forEach(
+        cachedConfig.files,
+        ({ filePath }) => statStableInfo(filePath, nowMs, isLiveClock),
+        { concurrency: "unbounded" },
+      );
+      if (
+        checks.every(
+          (check, index) => check.stable && check.token === cachedConfig.files[index]!.token,
+        )
+      ) {
+        return cachedConfig.stdout;
+      }
+    }
+    const effectiveConfig = yield* executeGit(
+      "GitVcsDriver.readBaseBranchInputsStamp",
+      cwd,
+      ["config", "--list", "--show-origin", "-z"],
+      { allowNonZeroExit: true },
+    );
+    if (effectiveConfig.exitCode !== 0 || effectiveConfig.stdoutTruncated) return null;
+    const originFiles = new Set<string>([
+      path.join(gitCommonDir, "config"),
+      path.join(gitCommonDir, "config.worktree"),
+      ...(gitDir ? [path.join(gitDir, "config.worktree")] : []),
+      ...defaultGlobalGitConfigFiles(hostEnv),
+    ]);
+    const normalizedLines: Array<string> = [];
+    let cacheable = true;
+    const parts = effectiveConfig.stdout.split("\0");
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      const origin = parts[i]!;
+      const entry = parts[i + 1]!;
+      normalizedLines.push(entry);
+      if (origin.startsWith("file:")) {
+        originFiles.add(origin.slice(5));
+      } else if (origin === "command line:") {
+        // Deterministic from executeGit args and GIT_CONFIG_PARAMETERS/COUNT in envFingerprint.
+      } else if (origin.length > 0) {
+        cacheable = false;
+      }
+    }
+    const configStdout = normalizedLines.join("\0");
+    if (cacheable && isLiveClock) {
+      const trackedFiles = yield* Effect.forEach(
+        Array.from(originFiles),
+        (filePath) =>
+          Effect.map(statStableInfo(filePath, nowMs, isLiveClock), (info) => ({
+            filePath,
+            ...info,
+          })),
+        { concurrency: "unbounded" },
+      );
+      if (trackedFiles.every((file) => file.stable)) {
+        baseBranchConfigCache.set(configCacheKey, {
+          stdout: configStdout,
+          envFingerprint,
+          files: trackedFiles.map(({ filePath, token }) => ({ filePath, token })),
+        });
+        if (baseBranchConfigCache.size > 512) {
+          const oldest = baseBranchConfigCache.keys().next().value;
+          if (oldest !== undefined) baseBranchConfigCache.delete(oldest);
+        }
+      }
+    }
+    return configStdout;
+  });
+
   const readBaseBranchInputsStamp = Effect.fn("GitVcsDriverCore.readBaseBranchInputsStamp", {
     attributes: routineSpan,
   })(function* (cwd: string, gitCommonDir: string) {
     const nowMs = yield* Clock.currentTimeMillis;
     const isLiveClock = nowMs >= 1_000_000_000_000;
     const hostEnv = yield* HostProcess.Environment;
-    const envFingerprint = [
-      hostEnv.GIT_CONFIG_GLOBAL ?? "",
-      hostEnv.GIT_CONFIG_SYSTEM ?? "",
-      hostEnv.GIT_CONFIG_NOSYSTEM ?? "",
-      hostEnv.GIT_CONFIG_PARAMETERS ?? "",
-      hostEnv.GIT_CONFIG_COUNT ?? "",
-      hostEnv.HOME ?? "",
-      hostEnv.XDG_CONFIG_HOME ?? "",
-    ].join("\0");
+    const envFingerprint = gitConfigEnvFingerprint(hostEnv);
     // Scope the short stamp grace per checkout and config environment so linked worktrees with
     // distinct config.worktree overrides never share an unverified shortcut.
     const stampCacheKey = `${gitCommonDir}\0${cwd}`;
@@ -4382,84 +4557,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     ) {
       return cachedStampEarly.stamp;
     }
-    // Avoid Effect PlatformError.SystemError allocations on routine ENOENT probes.
-    const statInfo = (target: string) =>
-      Effect.promise(() =>
-        NodeFS.promises.stat(target).then(
-          (info) => {
-            const mtimeMs = info.mtimeMs;
-            const token = `${info.ino}:${info.size}:${Math.trunc(mtimeMs)}`;
-            const stable = isLiveClock && nowMs - mtimeMs >= LIVE_STAT_STABILITY_MS;
-            return { token, stable };
-          },
-          () => ({ token: "-", stable: true }),
-        ),
-      );
+    const statInfo = (target: string) => statStableInfo(target, nowMs, isLiveClock);
     const statToken = (target: string) => Effect.map(statInfo(target), ({ token }) => token);
 
-    let configStdout: string | undefined;
-    const cachedConfig = baseBranchConfigCache.get(gitCommonDir);
-    if (cachedConfig !== undefined && cachedConfig.envFingerprint === envFingerprint) {
-      const checks = yield* Effect.forEach(
-        cachedConfig.files,
-        ({ filePath }) => statInfo(filePath),
-        {
-          concurrency: "unbounded",
-        },
-      );
-      if (
-        checks.every(
-          (check, index) => check.stable && check.token === cachedConfig.files[index]!.token,
-        )
-      ) {
-        configStdout = cachedConfig.stdout;
-      }
-    }
-    if (configStdout === undefined) {
-      const effectiveConfig = yield* executeGit(
-        "GitVcsDriver.readBaseBranchInputsStamp",
-        cwd,
-        ["config", "--list", "--show-origin", "-z"],
-        { allowNonZeroExit: true },
-      );
-      if (effectiveConfig.exitCode !== 0 || effectiveConfig.stdoutTruncated) return null;
-      const originFiles = new Set<string>([
-        path.join(gitCommonDir, "config"),
-        path.join(gitCommonDir, "config.worktree"),
-      ]);
-      const normalizedLines: Array<string> = [];
-      let cacheable = true;
-      const parts = effectiveConfig.stdout.split("\0");
-      for (let i = 0; i + 1 < parts.length; i += 2) {
-        const origin = parts[i]!;
-        const entry = parts[i + 1]!;
-        normalizedLines.push(entry);
-        if (origin.startsWith("file:")) {
-          originFiles.add(origin.slice(5));
-        } else if (origin.length > 0) {
-          cacheable = false;
-        }
-      }
-      configStdout = normalizedLines.join("\0");
-      if (cacheable) {
-        const trackedFiles = yield* Effect.forEach(
-          Array.from(originFiles),
-          (filePath) => Effect.map(statInfo(filePath), (info) => ({ filePath, ...info })),
-          { concurrency: "unbounded" },
-        );
-        if (trackedFiles.every((file) => file.stable)) {
-          baseBranchConfigCache.set(gitCommonDir, {
-            stdout: configStdout,
-            envFingerprint,
-            files: trackedFiles.map(({ filePath, token }) => ({ filePath, token })),
-          });
-          if (baseBranchConfigCache.size > 512) {
-            const oldest = baseBranchConfigCache.keys().next().value;
-            if (oldest !== undefined) baseBranchConfigCache.delete(oldest);
-          }
-        }
-      }
-    }
+    const configStdout = yield* readEffectiveGitConfigCached(cwd, gitCommonDir);
+    if (configStdout === null) return null;
 
     const packedRefsPath = path.join(gitCommonDir, "packed-refs");
     const [packedToken, reftableToken] = yield* Effect.all(
@@ -5572,11 +5674,47 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const hostEnv = yield* HostProcess.Environment;
     // Only `git config` honors `GIT_CONFIG`; `status` and `update-index` read the full config stack.
     const configEnv: NodeJS.ProcessEnv = { GIT_CONFIG: undefined };
+    let hasGitConfigEnv = false;
     for (const key of Object.keys(hostEnv)) {
-      if (key.toUpperCase() === "GIT_CONFIG") configEnv[key] = undefined;
+      if (key.toUpperCase() === "GIT_CONFIG") {
+        configEnv[key] = undefined;
+        if (hostEnv[key] !== undefined) hasGitConfigEnv = true;
+      }
     }
-    const [configResult, paths] = yield* Effect.all(
-      [
+    const STATUS_CONFIG_KEY_RE =
+      /^(?:status\.showuntrackedfiles|core\.(?:trustctime|checkstat|fsmonitor|untrackedcache))$/;
+    // Fast-path indexPath + status config when at a validated checkout root without pinHead or
+    // custom GIT_INDEX_FILE/GIT_DIR/GIT_WORK_TREE overrides.
+    const fastLayout =
+      !pinHead &&
+      hostEnv.GIT_INDEX_FILE === undefined &&
+      hostEnv.GIT_DIR === undefined &&
+      hostEnv.GIT_WORK_TREE === undefined
+        ? yield* Effect.gen(function* () {
+            const repo = yield* resolveCheckoutRepositoryPaths(cwd);
+            if (
+              repo === null ||
+              repo.gitDir === null ||
+              repo.worktreeRoot === null ||
+              repo.physicalCwd === null
+            ) {
+              return null;
+            }
+            const head = yield* readCheckoutHead(cwd, repo).pipe(
+              Effect.orElseSucceed(() => undefined),
+            );
+            return head === undefined
+              ? null
+              : {
+                  index: path.join(repo.gitDir, "index"),
+                  commonDir: repo.gitCommonDir,
+                  root: repo.worktreeRoot,
+                  gitDir: repo.gitDir,
+                };
+          }).pipe(Effect.orElseSucceed(() => null))
+        : null;
+    const readInitialStatusConfig = () => {
+      const runDirectConfig = () =>
         executeGit(
           "GitVcsDriver.statusDetails.config",
           cwd,
@@ -5587,16 +5725,45 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             "^(status\\.showuntrackedfiles|core\\.(trustctime|checkstat|fsmonitor|untrackedcache))$",
           ],
           { allowNonZeroExit: true, env: configEnv },
-        ).pipe(Effect.orElseSucceed(() => null)),
-        readPaths(
-          "--path-format=absolute",
-          "--git-path",
-          "index",
-          "--git-common-dir",
-          "--show-toplevel",
-          "--absolute-git-dir",
-          ...(pinHead ? ["--verify", "--quiet", "HEAD"] : []),
+        ).pipe(Effect.orElseSucceed(() => null));
+      if (hasGitConfigEnv || fastLayout === null) return runDirectConfig();
+      return readEffectiveGitConfigCached(cwd, fastLayout.commonDir, fastLayout.gitDir).pipe(
+        Effect.flatMap((fullConfig) =>
+          fullConfig === null
+            ? runDirectConfig()
+            : Effect.succeed({
+                exitCode: 0,
+                stdout: fullConfig
+                  .split("\0")
+                  .filter((entry) => {
+                    const nl = entry.indexOf("\n");
+                    const key = (nl === -1 ? entry : entry.slice(0, nl)).toLowerCase();
+                    return STATUS_CONFIG_KEY_RE.test(key);
+                  })
+                  .join("\0"),
+              }),
         ),
+        Effect.orElseSucceed(() => null),
+      );
+    };
+    const [configResult, paths] = yield* Effect.all(
+      [
+        readInitialStatusConfig(),
+        fastLayout !== null
+          ? Effect.succeed({
+              exitCode: 0,
+              stdout: `${fastLayout.index}\n${fastLayout.commonDir}\n${fastLayout.root}\n${fastLayout.gitDir}\n`,
+              stderr: "",
+            })
+          : readPaths(
+              "--path-format=absolute",
+              "--git-path",
+              "index",
+              "--git-common-dir",
+              "--show-toplevel",
+              "--absolute-git-dir",
+              ...(pinHead ? ["--verify", "--quiet", "HEAD"] : []),
+            ),
       ],
       { concurrency: "unbounded" },
     );

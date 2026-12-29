@@ -21,6 +21,7 @@ import {
   VcsProcessTimeoutError,
 } from "@t3tools/contracts/vcs";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { routineSpan } from "@t3tools/shared/observability";
 import type { SourceControlProcessInput } from "@t3tools/source-control-core/server/SourceControlHost";
 
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
@@ -330,7 +331,7 @@ export const make = Effect.gen(function* () {
     return semaphore.withPermits(1);
   };
 
-  const spawn = Effect.fn("VcsProcess.spawn")(function* (
+  const spawn = Effect.fn("VcsProcess.spawn", { attributes: routineSpan })(function* (
     input: VcsProcessInput,
     baseError: VcsProcessErrorContext,
   ) {
@@ -424,7 +425,9 @@ export const make = Effect.gen(function* () {
       : execution;
   });
 
-  const runUnbounded = Effect.fn("VcsProcess.runUnbounded")(function* (input: VcsProcessInput) {
+  const runUnbounded = Effect.fn("VcsProcess.runUnbounded", { attributes: routineSpan })(function* (
+    input: VcsProcessInput,
+  ) {
     const baseError = {
       operation: input.operation,
       command: input.command,
@@ -502,7 +505,9 @@ export const make = Effect.gen(function* () {
     } satisfies VcsProcessOutput;
   });
 
-  const run = Effect.fn("VcsProcess.run")(function* (input: VcsProcessInput) {
+  const run = Effect.fn("VcsProcess.run", { attributes: routineSpan })(function* (
+    input: VcsProcessInput,
+  ) {
     // Even a background slot can block submit through a queued PR sweep's shared repository probe.
     if (input.command === "git" && (yield* CheckpointPreparation)) {
       return yield* runUnbounded(input);

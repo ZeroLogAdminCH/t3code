@@ -13,6 +13,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { routineSpan } from "@t3tools/shared/observability";
 import { resolveSpawnCommand, runsGitWithoutConsole } from "@t3tools/shared/shell";
 import {
   collectUint8StreamText,
@@ -294,157 +295,159 @@ function finalizeRunProcess<R>(
 
 const commandName = (command: string) => command.replace(/^.*[\\/]/, "");
 
-const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
-  spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
-  input: ProcessRunInput,
-): Effect.fn.Return<ProcessRunOutput, ProcessRunError, Scope.Scope> {
-  yield* Effect.annotateCurrentSpan("process.command", commandName(input.command));
-  // Register first so reverse-order cleanup holds the permit until the child exits,
-  // even if the caller has already timed out and detached cleanup.
-  if (input.pollSemaphore) yield* input.pollSemaphore.takeScoped(1);
-  const maxOutputBytes = input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
-  const outputMode = input.outputMode ?? "error";
-  const truncatedMarker = input.truncatedMarker ?? "";
-  const extendEnv = input.env !== undefined;
-  const spawnCommand = yield* resolveSpawnCommand(
-    input.command,
-    input.args,
-    input.env === undefined ? {} : { env: input.env, extendEnv },
-  );
-
-  const toSpawnError = (cause: unknown) =>
-    new ProcessSpawnError({
-      command: input.command,
-      argumentCount: input.args.length,
-      cwd: input.cwd,
-      spawnCwd: input.spawnCwd,
-      resolvedCommand: spawnCommand.command,
-      resolvedArgumentCount: spawnCommand.args.length,
-      shell: input.shell ?? spawnCommand.shell,
-      cause,
-    });
-
-  const hostPlatform = yield* HostProcess.Platform;
-  const options = {
-    ...((input.spawnCwd ?? input.cwd) ? { cwd: input.spawnCwd ?? input.cwd } : {}),
-    ...(input.env !== undefined
-      ? {
-          env: input.env,
-          extendEnv,
-        }
-      : {}),
-    forceKillAfter: FORCE_KILL_AFTER,
-  } satisfies ChildProcess.CommandOptions;
-  const spawn = spawner
-    .spawn(
-      input.shell
-        ? ChildProcess.make(input.args.join(" "), [], { ...options, shell: spawnCommand.command })
-        : ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-            ...options,
-            shell: spawnCommand.shell,
-            ...(!spawnCommand.shell &&
-            runsGitWithoutConsole(hostPlatform, spawnCommand.command, spawnCommand.args)
-              ? { detached: true, windowsHide: true }
-              : {}),
-          }),
-    )
-    .pipe(
-      Effect.mapError(toSpawnError),
-      // Synchronous spawn throws arrive as defects; recover them too so callers see typed spawn failures.
-      Effect.catchDefect((cause) => Effect.fail(toSpawnError(cause))),
+const runProcessCore = Effect.fn("processRunner.runProcessCore", { attributes: routineSpan })(
+  function* (
+    spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
+    input: ProcessRunInput,
+  ): Effect.fn.Return<ProcessRunOutput, ProcessRunError, Scope.Scope> {
+    yield* Effect.annotateCurrentSpan("process.command", commandName(input.command));
+    // Register first so reverse-order cleanup holds the permit until the child exits,
+    // even if the caller has already timed out and detached cleanup.
+    if (input.pollSemaphore) yield* input.pollSemaphore.takeScoped(1);
+    const maxOutputBytes = input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+    const outputMode = input.outputMode ?? "error";
+    const truncatedMarker = input.truncatedMarker ?? "";
+    const extendEnv = input.env !== undefined;
+    const spawnCommand = yield* resolveSpawnCommand(
+      input.command,
+      input.args,
+      input.env === undefined ? {} : { env: input.env, extendEnv },
     );
-  const child = yield* input.onSpawn === undefined
-    ? spawn
-    : spawn.pipe(
-        Effect.tap(() => Effect.sync(() => input.onSpawn?.())),
-        Effect.uninterruptible,
-      );
 
-  const stdin = input.stdin;
-  const onStdoutChunk = input.onStdoutChunk;
-  const writeStdin =
-    stdin === undefined
-      ? Effect.void
-      : Stream.run(Stream.encodeText(Stream.make(stdin)), child.stdin).pipe(
-          Effect.mapError(
-            (cause) =>
-              new ProcessStdinError({
-                command: input.command,
-                argumentCount: input.args.length,
-                cwd: input.cwd,
-                spawnCwd: input.spawnCwd,
-                stdinBytes: Buffer.byteLength(stdin),
-                cause,
-              }),
-          ),
-          // A child that exits before reading all of stdin breaks the pipe. Its exit code and
-          // stderr say why, so the write only fails the run when the child cannot report.
-          Effect.catch((error) =>
-            child.exitCode.pipe(
-              Effect.matchEffect({
-                onFailure: () => Effect.fail(error),
-                onSuccess: () => Effect.void,
-              }),
-            ),
-          ),
+    const toSpawnError = (cause: unknown) =>
+      new ProcessSpawnError({
+        command: input.command,
+        argumentCount: input.args.length,
+        cwd: input.cwd,
+        spawnCwd: input.spawnCwd,
+        resolvedCommand: spawnCommand.command,
+        resolvedArgumentCount: spawnCommand.args.length,
+        shell: input.shell ?? spawnCommand.shell,
+        cause,
+      });
+
+    const hostPlatform = yield* HostProcess.Platform;
+    const options = {
+      ...((input.spawnCwd ?? input.cwd) ? { cwd: input.spawnCwd ?? input.cwd } : {}),
+      ...(input.env !== undefined
+        ? {
+            env: input.env,
+            extendEnv,
+          }
+        : {}),
+      forceKillAfter: FORCE_KILL_AFTER,
+    } satisfies ChildProcess.CommandOptions;
+    const spawn = spawner
+      .spawn(
+        input.shell
+          ? ChildProcess.make(input.args.join(" "), [], { ...options, shell: spawnCommand.command })
+          : ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+              ...options,
+              shell: spawnCommand.shell,
+              ...(!spawnCommand.shell &&
+              runsGitWithoutConsole(hostPlatform, spawnCommand.command, spawnCommand.args)
+                ? { detached: true, windowsHide: true }
+                : {}),
+            }),
+      )
+      .pipe(
+        Effect.mapError(toSpawnError),
+        // Synchronous spawn throws arrive as defects; recover them too so callers see typed spawn failures.
+        Effect.catchDefect((cause) => Effect.fail(toSpawnError(cause))),
+      );
+    const child = yield* input.onSpawn === undefined
+      ? spawn
+      : spawn.pipe(
+          Effect.tap(() => Effect.sync(() => input.onSpawn?.())),
+          Effect.uninterruptible,
         );
 
-  const [stdout, stderr] = yield* Effect.all(
-    [
-      collectText({
-        command: input.command,
-        args: input.args,
-        cwd: input.cwd,
-        spawnCwd: input.spawnCwd,
-        streamName: "stdout",
-        stream: onStdoutChunk
-          ? child.stdout.pipe(Stream.tap((chunk) => Effect.sync(() => onStdoutChunk(chunk))))
-          : child.stdout,
-        maxOutputBytes,
-        outputMode,
-        truncatedMarker,
-      }),
-      collectText({
-        command: input.command,
-        args: input.args,
-        cwd: input.cwd,
-        spawnCwd: input.spawnCwd,
-        streamName: "stderr",
-        stream: child.stderr,
-        maxOutputBytes,
-        outputMode,
-        truncatedMarker,
-      }),
-      writeStdin,
-    ],
-    { concurrency: "unbounded" },
-  );
+    const stdin = input.stdin;
+    const onStdoutChunk = input.onStdoutChunk;
+    const writeStdin =
+      stdin === undefined
+        ? Effect.void
+        : Stream.run(Stream.encodeText(Stream.make(stdin)), child.stdin).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProcessStdinError({
+                  command: input.command,
+                  argumentCount: input.args.length,
+                  cwd: input.cwd,
+                  spawnCwd: input.spawnCwd,
+                  stdinBytes: Buffer.byteLength(stdin),
+                  cause,
+                }),
+            ),
+            // A child that exits before reading all of stdin breaks the pipe. Its exit code and
+            // stderr say why, so the write only fails the run when the child cannot report.
+            Effect.catch((error) =>
+              child.exitCode.pipe(
+                Effect.matchEffect({
+                  onFailure: () => Effect.fail(error),
+                  onSuccess: () => Effect.void,
+                }),
+              ),
+            ),
+          );
 
-  const exitCode = yield* child.exitCode.pipe(
-    Effect.mapError(
-      (cause) =>
-        new ProcessReadError({
+    const [stdout, stderr] = yield* Effect.all(
+      [
+        collectText({
           command: input.command,
-          argumentCount: input.args.length,
+          args: input.args,
           cwd: input.cwd,
           spawnCwd: input.spawnCwd,
-          stream: "exitCode",
-          cause,
+          streamName: "stdout",
+          stream: onStdoutChunk
+            ? child.stdout.pipe(Stream.tap((chunk) => Effect.sync(() => onStdoutChunk(chunk))))
+            : child.stdout,
+          maxOutputBytes,
+          outputMode,
+          truncatedMarker,
         }),
-    ),
-  );
+        collectText({
+          command: input.command,
+          args: input.args,
+          cwd: input.cwd,
+          spawnCwd: input.spawnCwd,
+          streamName: "stderr",
+          stream: child.stderr,
+          maxOutputBytes,
+          outputMode,
+          truncatedMarker,
+        }),
+        writeStdin,
+      ],
+      { concurrency: "unbounded" },
+    );
 
-  return {
-    stdout: stdout.text,
-    stderr: stderr.text,
-    code: exitCode,
-    timedOut: false,
-    stdoutTruncated: stdout.truncated,
-    stderrTruncated: stderr.truncated,
-    stdoutInvalidUtf8: stdout.invalidUtf8,
-    stderrInvalidUtf8: stderr.invalidUtf8,
-  } satisfies ProcessRunOutput;
-});
+    const exitCode = yield* child.exitCode.pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProcessReadError({
+            command: input.command,
+            argumentCount: input.args.length,
+            cwd: input.cwd,
+            spawnCwd: input.spawnCwd,
+            stream: "exitCode",
+            cause,
+          }),
+      ),
+    );
+
+    return {
+      stdout: stdout.text,
+      stderr: stderr.text,
+      code: exitCode,
+      timedOut: false,
+      stdoutTruncated: stdout.truncated,
+      stderrTruncated: stderr.truncated,
+      stdoutInvalidUtf8: stdout.invalidUtf8,
+      stderrInvalidUtf8: stderr.invalidUtf8,
+    } satisfies ProcessRunOutput;
+  },
+);
 
 /** @public */
 export const make = Effect.fn("ProcessRunner.make")(function* () {
