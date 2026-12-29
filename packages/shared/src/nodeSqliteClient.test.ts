@@ -1045,6 +1045,20 @@ it.effect(
         );
         assert.isTrue(Exit.isFailure(txExit), "COMMIT on a poisoned transaction must fail");
         assert.deepEqual(yield* sql`SELECT name FROM entries`, []);
+        // Subsequent transactions must recover cleanly after COMMIT clears worker poison.
+        yield* sql.withTransaction(sql`INSERT INTO entries VALUES ('after-commit-recovery')`);
+        // Also verify the uncaught-error ROLLBACK path clears worker poison for later transactions.
+        other.exec("BEGIN IMMEDIATE; UPDATE counters SET value = 100 WHERE id = 1");
+        const rollbackTxExit = yield* sql
+          .withTransaction(sql`INSERT INTO entries VALUES ('will-rollback')`)
+          .pipe(Effect.exit);
+        other.exec("ROLLBACK");
+        assert.isTrue(Exit.isFailure(rollbackTxExit));
+        yield* sql.withTransaction(sql`INSERT INTO entries VALUES ('after-rollback-recovery')`);
+        assert.deepEqual(yield* sql`SELECT name FROM entries ORDER BY rowid`, [
+          { name: "after-commit-recovery" },
+          { name: "after-rollback-recovery" },
+        ]);
       }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
@@ -1078,6 +1092,11 @@ it.effect(
           .pipe(Effect.exit);
         assert.isTrue(Exit.isFailure(txExit));
         assert.deepEqual(yield* sql`SELECT name FROM entries`, []);
+        // Writer worker must accept fresh transactions cleanly after the poisoned rollback/commit.
+        yield* sql.withTransaction(sql`INSERT INTO entries VALUES ('after-concurrent-recovery')`);
+        assert.deepEqual(yield* sql`SELECT name FROM entries`, [
+          { name: "after-concurrent-recovery" },
+        ]);
       }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

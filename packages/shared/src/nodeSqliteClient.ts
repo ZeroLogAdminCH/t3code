@@ -819,8 +819,10 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         }
         // If deferred BEGIN failed (e.g. SQLITE_BUSY), reject every subsequent statement inside
         // this transaction so caught errors cannot silently execute writes in autocommit mode.
-        if (poisonedTransactionError !== undefined) {
-          return endsTransaction ? Effect.succeed([]) : Effect.fail(poisonedTransactionError);
+        // COMMIT and ROLLBACK must still reach the worker to clear its txPoisonedError state.
+        const isTxEnd = "sql" in input && /^\s*(?:COMMIT|ROLLBACK)\s*$/i.test(input.sql);
+        if (poisonedTransactionError !== undefined && !isTxEnd) {
+          return Effect.fail(poisonedTransactionError);
         }
         const safeIntegers = Boolean(Context.get(fiber.context, Client.SafeIntegers));
         const reply = Effect.callback<ReadonlyArray<any>, SqlError.SqlError>((resume) => {
@@ -981,15 +983,11 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             }
           }
           if (statement === "COMMIT" || statement === "ROLLBACK") {
-            const poisoned = poisonedTransactionError;
             const hadPendingBegin = pendingBegin !== undefined;
             poisonedTransactionError = undefined;
             pendingBegin = undefined;
             pendingSavepoints.length = 0;
             inTransaction = false;
-            if (poisoned !== undefined) {
-              return statement === "ROLLBACK" ? Effect.succeed([]) : Effect.fail(poisoned);
-            }
             if (hadPendingBegin) {
               return Effect.succeed([]);
             }
