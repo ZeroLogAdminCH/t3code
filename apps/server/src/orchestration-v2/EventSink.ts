@@ -33,6 +33,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import type * as Statement from "effect/sql/Statement";
 import * as Layer from "effect/Layer";
@@ -1020,7 +1021,10 @@ const layerBase: Layer.Layer<
         if (batch !== undefined) batch.eventCount += input.events.length;
         const event = input.events[0];
         const prepareInsert = eventStore.prepareProgressInsert;
+        const progressBatchEnabled =
+          (yield* HostProcess.Environment).T3CODE_EVENTSINK_PROGRESS_BATCH !== "0";
         if (
+          progressBatchEnabled &&
           batch === undefined &&
           event !== undefined &&
           input.events.length === 1 &&
