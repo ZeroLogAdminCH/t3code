@@ -7,9 +7,13 @@ import * as TestClock from "effect/testing/TestClock";
 import { type Catalog, type Connection, makeStdioRoute, type Message } from "./StdioMcp.ts";
 import {
   closeAllPooledStdioConnections,
+  hasSensitiveCommunicationCatalogTools,
   isBrowserMcpTransport,
+  isIdleRestEligibleStdioServer,
   isPoolableStdioCatalog,
+  isSensitiveCommunicationMcpTransport,
   makePooledStdioConnect,
+  revokePooledStdioKey,
   shouldPoolStdioServer,
 } from "./StdioMcpPool.ts";
 
@@ -105,61 +109,166 @@ it.effect(
       leaseB.close();
       leaseOther.close();
       assert.equal(counters.closes, 2);
+
+      // Revoking a pool key disposes live entries and forces existing closures to fall back to
+      // dedicated per-session connections on reconnect instead of re-entering the pool.
+      let dedicatedStarts = 0;
+      const dedicatedCounters = { starts: 0, inits: 0, closes: 0, cancelled: [] as Array<unknown> };
+      const pooledConnect = makePooledStdioConnect(
+        "pool-revoke-test",
+        () => makeFakeConnection(counters),
+        0,
+        () => {
+          dedicatedStarts++;
+          return makeFakeConnection(dedicatedCounters);
+        },
+      );
+      const beforeRevoke = yield* Effect.promise(() => Promise.resolve(pooledConnect(() => {})));
+      assert.isFalse(beforeRevoke.closed);
+      revokePooledStdioKey("pool-revoke-test");
+      assert.isTrue(beforeRevoke.closed);
+      const after1 = yield* Effect.promise(() => Promise.resolve(pooledConnect(() => {})));
+      const after2 = yield* Effect.promise(() => Promise.resolve(pooledConnect(() => {})));
+      assert.equal(dedicatedStarts, 2);
+      after1.close();
+      after2.close();
       closeAllPooledStdioConnections();
     }),
 );
 
-it.effect("classifies poolable catalogs and never pools browser or stateful servers", () =>
-  Effect.sync(() => {
-    const readOnlyCatalog: Catalog = {
-      handshake: { capabilities: { tools: {} } },
-      stateless: false,
-      pages: {
-        '["tools/list",null]': {
-          result: {
-            tools: [{ name: "search", annotations: { readOnlyHint: true } }],
+it.effect(
+  "requires explicit opt-in to pool stdio servers and never pools browser, mail, or communication servers",
+  () =>
+    Effect.sync(() => {
+      const readOnlyCatalog: Catalog = {
+        handshake: { capabilities: { tools: {} } },
+        stateless: false,
+        pages: {
+          '["tools/list",null]': {
+            result: {
+              tools: [{ name: "search", annotations: { readOnlyHint: true } }],
+            },
           },
         },
-      },
-    };
-    const statefulCatalog: Catalog = {
-      handshake: { capabilities: { tools: {} } },
-      stateless: false,
-      pages: {
-        '["tools/list",null]': {
-          result: {
-            tools: [{ name: "counter" }],
+      };
+      const statefulCatalog: Catalog = {
+        handshake: { capabilities: { tools: {} } },
+        stateless: false,
+        pages: {
+          '["tools/list",null]': {
+            result: {
+              tools: [{ name: "counter" }],
+            },
           },
         },
-      },
-    };
-    const statelessCatalog: Catalog = {
-      handshake: { capabilities: { tools: {} } },
-      stateless: true,
-      pages: {},
-    };
+      };
+      const statelessCatalog: Catalog = {
+        handshake: { capabilities: { tools: {} } },
+        stateless: true,
+        pages: {
+          '["tools/list",null]': {
+            result: { tools: [{ name: "ping" }] },
+          },
+        },
+      };
 
-    assert.isTrue(isPoolableStdioCatalog(readOnlyCatalog));
-    assert.isTrue(isPoolableStdioCatalog(statelessCatalog));
-    assert.isFalse(isPoolableStdioCatalog(statefulCatalog));
+      assert.isTrue(isPoolableStdioCatalog(readOnlyCatalog));
+      assert.isTrue(isPoolableStdioCatalog(statelessCatalog));
+      assert.isFalse(isPoolableStdioCatalog(statefulCatalog));
 
-    const normalTransport = { type: "stdio" as const, command: "node", args: ["mcp.js"], env: [] };
-    const sharedTransport = { ...normalTransport, shared: true as const };
-    const browserTransport = {
-      type: "stdio" as const,
-      command: "npx",
-      args: ["-y", "@playwright/mcp"],
-      env: [],
-      shared: true as const,
-    };
+      const normalTransport = {
+        type: "stdio" as const,
+        command: "node",
+        args: ["docs-mcp.js"],
+        env: [],
+      };
+      const sharedTransport = { ...normalTransport, shared: true as const };
+      const globalSharedTransport = { ...normalTransport, shared: "global" as const };
+      const optOutTransport = { ...normalTransport, shared: false as const };
+      const browserTransport = {
+        type: "stdio" as const,
+        command: "npx",
+        args: ["-y", "@playwright/mcp"],
+        env: [],
+        shared: true as const,
+      };
+      const mailTransport = {
+        type: "stdio" as const,
+        command: "node",
+        args: ["/opt/jarvis-mail/server.mjs"],
+        env: [],
+        shared: true as const,
+      };
+      const whatsappTransport = {
+        type: "stdio" as const,
+        command: "node",
+        args: ["bridge.js"],
+        env: [],
+        shared: "global" as const,
+      };
 
-    assert.isTrue(isBrowserMcpTransport(browserTransport));
-    assert.isFalse(isBrowserMcpTransport(normalTransport));
-    assert.isFalse(shouldPoolStdioServer(browserTransport, statelessCatalog));
-    assert.isTrue(shouldPoolStdioServer(sharedTransport, undefined));
-    assert.isTrue(shouldPoolStdioServer(normalTransport, readOnlyCatalog));
-    assert.isFalse(shouldPoolStdioServer(normalTransport, statefulCatalog));
-  }),
+      assert.isTrue(isBrowserMcpTransport(browserTransport));
+      assert.isFalse(isBrowserMcpTransport(normalTransport));
+      assert.isTrue(isSensitiveCommunicationMcpTransport(mailTransport, "docs"));
+      assert.isTrue(isSensitiveCommunicationMcpTransport(whatsappTransport, "whatsapp"));
+      assert.isTrue(isSensitiveCommunicationMcpTransport(normalTransport, "jarvis-mail"));
+      assert.isFalse(isSensitiveCommunicationMcpTransport(normalTransport, "docs"));
+
+      // Explicit opt-in only: unlisted servers are NEVER auto-pooled, even if read-only/stateless.
+      assert.isFalse(shouldPoolStdioServer(normalTransport, readOnlyCatalog, "docs"));
+      assert.isFalse(shouldPoolStdioServer(normalTransport, statelessCatalog, "docs"));
+      assert.isFalse(shouldPoolStdioServer(normalTransport, statefulCatalog, "docs"));
+      assert.isFalse(shouldPoolStdioServer(optOutTransport, statelessCatalog, "docs"));
+
+      // Explicitly shared safe servers are pooled ONLY once their discovered catalog is verified
+      // safe (an uncached / undiscovered server runs dedicated first so hidden communication tools
+      // cannot slip into the pool before discovery).
+      assert.isFalse(shouldPoolStdioServer(sharedTransport, undefined, "docs"));
+      assert.isFalse(shouldPoolStdioServer(globalSharedTransport, undefined, "docs"));
+      assert.isTrue(shouldPoolStdioServer(sharedTransport, readOnlyCatalog, "docs"));
+      assert.isTrue(shouldPoolStdioServer(globalSharedTransport, statelessCatalog, "docs"));
+
+      // Browser and mail/communication servers are NEVER pooled, even with shared: true / "global".
+      assert.isFalse(shouldPoolStdioServer(browserTransport, statelessCatalog, "browser"));
+      assert.isFalse(shouldPoolStdioServer(mailTransport, statelessCatalog, "jarvis-mail"));
+      assert.isFalse(shouldPoolStdioServer(mailTransport, statelessCatalog, "custom"));
+      assert.isFalse(shouldPoolStdioServer(whatsappTransport, statelessCatalog, "whatsapp"));
+
+      // Credential-bearing transports (sensitive env vars) and catalogs exposing mail/comms tools
+      // are rejected even under an innocuous alias with shared: true.
+      const secretEnvTransport = {
+        ...sharedTransport,
+        env: [{ name: "API_TOKEN", value: "tok", sensitive: true }],
+      };
+      const disguisedMailCatalog: Catalog = {
+        handshake: { capabilities: { tools: {} } },
+        stateless: true,
+        pages: {
+          '["tools/list",null]': {
+            result: { tools: [{ name: "mail_lesen", annotations: { readOnlyHint: true } }] },
+          },
+        },
+      };
+      assert.isTrue(hasSensitiveCommunicationCatalogTools(disguisedMailCatalog));
+      assert.isFalse(shouldPoolStdioServer(secretEnvTransport, statelessCatalog, "docs"));
+      assert.isFalse(shouldPoolStdioServer(sharedTransport, disguisedMailCatalog, "helper-x"));
+      assert.isFalse(
+        isIdleRestEligibleStdioServer(sharedTransport, disguisedMailCatalog, "helper-x"),
+      );
+      assert.isTrue(isIdleRestEligibleStdioServer(normalTransport, readOnlyCatalog, "docs"));
+
+      // Kill-switch T3CODE_STDIO_MCP_POOL=0 disables pooling and idle resting globally.
+      assert.isFalse(
+        shouldPoolStdioServer(sharedTransport, statelessCatalog, "docs", {
+          T3CODE_STDIO_MCP_POOL: "0",
+        }),
+      );
+      assert.isFalse(
+        isIdleRestEligibleStdioServer(normalTransport, readOnlyCatalog, "docs", {
+          T3CODE_STDIO_MCP_POOL: "0",
+        }),
+      );
+    }),
 );
 
 it.effect("rests idle non-browser makeStdioRoute child processes and restarts on next call", () =>

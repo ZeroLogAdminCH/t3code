@@ -12,7 +12,13 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import { Catalog, type Connect, makeStdioRoute, type StdioServer } from "./StdioMcp.ts";
-import { makePooledStdioConnect, shouldPoolStdioServer } from "./StdioMcpPool.ts";
+import {
+  hasSensitiveCommunicationCatalogTools,
+  isIdleRestEligibleStdioServer,
+  makePooledStdioConnect,
+  revokePooledStdioKey,
+  shouldPoolStdioServer,
+} from "./StdioMcpPool.ts";
 
 const stringify = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const decodeCatalog = Schema.decodeUnknownEffect(
@@ -136,13 +142,14 @@ export const openCatalogRoute = Effect.fn("StdioCatalog.openCatalogRoute")(funct
       if (marker === expected) marker = undefined;
     }
   }, catalogWrites.withPermits(1));
-  const restartSafe = shouldPoolStdioServer(transport, catalog);
+  const poolEligible = shouldPoolStdioServer(transport, catalog, name, environment);
+  const idleRestEligible = isIdleRestEligibleStdioServer(transport, catalog, name, environment);
   const pooled =
-    input.poolKey !== undefined && restartSafe
-      ? makePooledStdioConnect(input.poolKey, input.connectPooled ?? connect)
+    input.poolKey !== undefined && poolEligible
+      ? makePooledStdioConnect(input.poolKey, input.connectPooled ?? connect, undefined, connect)
       : connect;
   const effectiveIdleRestMs =
-    input.idleRestMs !== undefined && restartSafe ? input.idleRestMs : undefined;
+    input.idleRestMs !== undefined && idleRestEligible ? input.idleRestMs : undefined;
   return yield* makeStdioRoute(
     server,
     (push) =>
@@ -163,7 +170,16 @@ export const openCatalogRoute = Effect.fn("StdioCatalog.openCatalogRoute")(funct
     () => NodeCrypto.randomUUID(),
     forget,
     input.startupMs,
-    (value, complete) => save(value, marker, complete),
+    (value, complete) =>
+      Effect.sync(() => {
+        if (
+          input.poolKey !== undefined &&
+          (hasSensitiveCommunicationCatalogTools(value) ||
+            !shouldPoolStdioServer(transport, value, name, environment))
+        ) {
+          revokePooledStdioKey(input.poolKey);
+        }
+      }).pipe(Effect.andThen(save(value, marker, complete))),
     !catalog || age >= catalogTtl(catalog),
     effectiveIdleRestMs,
   );
