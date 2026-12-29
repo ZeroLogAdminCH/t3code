@@ -23,6 +23,8 @@ import * as McpGateway from "./McpGateway.ts";
 import { digest, lastingVariables, openCatalogRoute } from "./StdioCatalog.ts";
 import { type Connect, connectStdio, makeSharedStdioRoute, type StdioServer } from "./StdioMcp.ts";
 
+const STDIO_IDLE_REST_MS = 120_000;
+
 export class CommandRelay extends Context.Service<
   CommandRelay,
   {
@@ -105,16 +107,31 @@ const make = Effect.gen(function* () {
           const key = [session.providerInstanceId, session.mcpProject?.id];
           // The same for equal settings: agents take a new address for a new server, and some are
           // given their servers again every turn.
-          const id = `~${digest([key, host.cwd, lastingVariables(env), name, transport])}`;
+          const lasting = lastingVariables(env);
+          const id = `~${digest([key, host.cwd, lasting, name, transport])}`;
+          const poolKey = digest([
+            "relay",
+            session.providerInstanceId,
+            transport.shared === "global" ? undefined : host.cwd,
+            lasting,
+            transport.command,
+            transport.args,
+          ]);
           if (!routes.has(id)) {
+            const pooledEnv: NodeJS.ProcessEnv = { ...env };
+            delete pooledEnv[PortScanner.AGENT_THREAD_ENV];
             const open = openCatalogRoute({
               server,
               session,
               directory,
               environment: env,
               key,
+              poolKey,
+              idleRestMs: STDIO_IDLE_REST_MS,
               connect: (push) =>
                 Effect.runPromiseWith(context)(start(session, server, host, env, push)),
+              connectPooled: (push) =>
+                Effect.runPromiseWith(context)(start(session, server, host, pooledEnv, push)),
             });
             routes.set(
               id,

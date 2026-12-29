@@ -1,7 +1,9 @@
 import type { McpStdioTransport } from "@t3tools/contracts/agentTools";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
@@ -25,7 +27,7 @@ const Message = Schema.StructWithRest(
   }),
   [fields],
 );
-type Message = typeof Message.Type;
+export type Message = typeof Message.Type;
 const parse = Schema.decodeUnknownOption(Schema.fromJsonString(Message));
 const initialized = { jsonrpc: "2.0", method: "notifications/initialized" };
 const cancelled = (requestId: Message["id"]) => ({
@@ -45,7 +47,7 @@ export const Catalog = Schema.Struct({
   pages: Schema.Record(Schema.String, fields),
 });
 const parseCatalog = Schema.decodeUnknownOption(Catalog);
-type Catalog = typeof Catalog.Type;
+export type Catalog = typeof Catalog.Type;
 const pageKey = (message: Message) => JSON.stringify([message.method, message.params?.cursor]);
 
 export function connectStdio(
@@ -164,7 +166,7 @@ export function connectStdio(
   };
 }
 
-type Connection = ReturnType<typeof connectStdio>;
+export type Connection = ReturnType<typeof connectStdio>;
 export type Connect = (push: (message: Message) => void) => Connection | Promise<Connection>;
 
 export interface StdioServer {
@@ -211,7 +213,9 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
   startupMs = 30_000,
   save?: (catalog: Catalog, complete: boolean) => Effect.Effect<void, E>,
   refresh = true,
+  idleRestMs?: number,
 ) {
+  const runFork = Effect.runForkWith(yield* Effect.context<never>());
   const expired = HttpServerResponse.empty({ status: 404 });
   let disposed = false;
   let latest = initial;
@@ -300,7 +304,53 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
     let ready: Promise<typeof live> | undefined;
     let listeners = 0;
     let listened = false;
+    const inFlightServerRequests = new Set<string | number>();
     let rests = 0;
+    let idleFiber: Fiber.Fiber<void, never> | undefined;
+    const cancelIdleRest = () => {
+      const fiber = idleFiber;
+      idleFiber = undefined;
+      if (fiber !== undefined) runFork(Fiber.interrupt(fiber));
+    };
+    const restProcess = () => {
+      cancelIdleRest();
+      rests++;
+      inFlightServerRequests.clear();
+      live?.close();
+    };
+    const canIdleRest = () =>
+      idleRestMs !== undefined &&
+      idleRestMs > 0 &&
+      !closed &&
+      !disposed &&
+      calls === 0 &&
+      listeners === 0 &&
+      subscription === undefined &&
+      inFlightServerRequests.size === 0 &&
+      live !== undefined &&
+      !live.closed;
+    const scheduleIdleRest = () => {
+      if (!canIdleRest()) return;
+      cancelIdleRest();
+      idleFiber = runFork(
+        Effect.sleep(Duration.millis(idleRestMs!)).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              idleFiber = undefined;
+              if (canIdleRest()) {
+                rests++;
+                live?.close();
+              }
+            }),
+          ),
+          Effect.ignore,
+        ),
+      );
+    };
+    const finishCall = () => {
+      calls--;
+      if (calls === 0) scheduleIdleRest();
+    };
     const spawn = async (signal: AbortSignal) => {
       if (closed || disposed) throw new Error("MCP session ended");
       const seen = rests;
@@ -310,6 +360,7 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
     };
     const close = () => {
       closed = true;
+      cancelIdleRest();
       live?.close();
       Queue.endUnsafe(events);
     };
@@ -333,7 +384,13 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
         if (queue) Queue.offerUnsafe(queue, encode(event));
         return;
       }
-      if ((!stateless || subscription) && Queue.offerUnsafe(events, encode(event))) return;
+      if ((!stateless || subscription) && Queue.offerUnsafe(events, encode(event))) {
+        if (event.id !== undefined) {
+          inFlightServerRequests.add(event.id);
+          cancelIdleRest();
+        }
+        return;
+      }
       if (event.id !== undefined)
         live?.send({
           jsonrpc: "2.0",
@@ -385,11 +442,7 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
               }).pipe(
                 Effect.flatMap((response) => record(request, response)),
                 Effect.ignore,
-                Effect.ensuring(
-                  Effect.sync(() => {
-                    calls--;
-                  }),
-                ),
+                Effect.ensuring(Effect.sync(finishCall)),
                 Effect.forkDetach,
               );
             }
@@ -425,10 +478,12 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
       Effect.sync(() => {
         listeners++;
         listened = true;
+        cancelIdleRest();
         return listen.pipe(
           Stream.ensuring(
             Effect.sync(() => {
               listeners--;
+              if (listeners === 0) scheduleIdleRest();
             }),
           ),
         );
@@ -517,6 +572,10 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
           waiting.delete(message.params?.requestId)
         )
           return HttpServerResponse.empty({ status: 202 });
+        if (!message.method && message.id !== undefined) {
+          inFlightServerRequests.delete(message.id);
+          if (calls === 0) scheduleIdleRest();
+        }
         if (message.method !== initialized.method || !catalog) live?.send(message);
         return HttpServerResponse.empty({ status: 202 });
       }
@@ -524,6 +583,7 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
       // Claude subscribes to list changes while idle. Attach its listener to stdio on first use.
       if (stateless && message.method === "subscriptions/listen") {
         subscription = message;
+        cancelIdleRest();
         if (live && !live.closed && handshake) live.send(message);
         else if (catalog)
           Queue.offerUnsafe(
@@ -547,6 +607,7 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
                 if (subscription !== message) return;
                 subscription = undefined;
                 live?.send(cancelled(message.id));
+                scheduleIdleRest();
               }),
             ),
           ),
@@ -565,6 +626,7 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
       });
       const result = Effect.gen(function* () {
         calls++;
+        cancelIdleRest();
         waiting.set(message.id, message);
         if (closed) return failure("MCP session ended.");
         // A connected server may exit between calls. A failed handshake stays failed until reconnect.
@@ -601,8 +663,8 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
       }).pipe(
         Effect.ensuring(
           Effect.sync(() => {
-            calls--;
             if (waiting.get(message.id) === message) waiting.delete(message.id);
+            finishCall();
           }),
         ),
       );
@@ -633,10 +695,7 @@ export const makeStdioRoute = Effect.fn("McpGateway.makeStdioRoute")(function* <
       listening: () => listeners > 0,
       listened: () => listened,
       /** Stops the process. The next call starts another, as after one that exited. */
-      rest: () => {
-        rests++;
-        live?.close();
-      },
+      rest: restProcess,
       listen: () => streamEvents(attached),
     };
   });
