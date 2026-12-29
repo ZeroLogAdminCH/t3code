@@ -85,11 +85,7 @@ function findIndexById<T extends { readonly id: unknown }>(
 }
 
 /** Copies `items` with `item` at `index` and records the replacement for derived atoms. */
-export function replaceShellArrayAt<T>(
-  items: ReadonlyArray<T>,
-  index: number,
-  item: T,
-): ReadonlyArray<T> {
+function replaceShellArrayAt<T>(items: ReadonlyArray<T>, index: number, item: T): ReadonlyArray<T> {
   const next = items.slice();
   next[index] = item;
   let transitions = shellArrayReplacements.get(items);
