@@ -854,9 +854,21 @@ export const make = Effect.gen(function* () {
       Effect.catchCauseIf(
         (cause) => !Cause.hasInterruptsOnly(cause),
         (cause) =>
-          Effect.logWarning("automatic thread settlement sweep failed", {
-            cause: Cause.pretty(cause),
-          }),
+          Effect.sync(() => {
+            if (threadId !== undefined) {
+              settledNoBackgroundWork.delete(threadId);
+              settledInactiveSession.delete(threadId);
+            } else {
+              settledNoBackgroundWork.clear();
+              settledInactiveSession.clear();
+            }
+          }).pipe(
+            Effect.andThen(
+              Effect.logWarning("automatic thread settlement sweep failed", {
+                cause: Cause.pretty(cause),
+              }),
+            ),
+          ),
       ),
     );
   let fullSweepPending = false;
@@ -1138,6 +1150,19 @@ export const make = Effect.gen(function* () {
   );
 
   const isForegroundItem = makeForegroundWorkTracker();
+  // Avoid redundant per-thread settlement DB sweeps on repeated mid-turn provider-thread and
+  // provider-session updates that stay in a non-blocking/inactive state; re-sweep on any transition.
+  const MAX_TRACKED_SETTLEMENT_STATES = 4096;
+  const settledNoBackgroundWork = new Set<ThreadId>();
+  const settledInactiveSession = new Set<ThreadId>();
+  const rememberBounded = (set: Set<ThreadId>, threadId: ThreadId) => {
+    set.delete(threadId);
+    set.add(threadId);
+    if (set.size > MAX_TRACKED_SETTLEMENT_STATES) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+  };
   const processEvent = (event: OrchestrationV2DomainEvent) => {
     const foreground = isForegroundItem(event);
     switch (event.type) {
@@ -1148,6 +1173,8 @@ export const make = Effect.gen(function* () {
         );
       case "thread.archived":
       case "thread.deleted":
+        settledNoBackgroundWork.delete(event.threadId);
+        settledInactiveSession.delete(event.threadId);
         return retryHeldSettleScripts.pipe(Effect.andThen(enqueueFullSweep()));
       case "thread.metadata-updated":
         return retryHeldSettleScripts;
@@ -1162,10 +1189,17 @@ export const make = Effect.gen(function* () {
         return isOrchestrationV2WorkActive(event.payload.status)
           ? Effect.void
           : enqueueThread(event.threadId);
-      case "provider-thread.updated":
-        return backgroundWorkHoldsCompletion(event.payload.pendingBackgroundTasks ?? [])
-          ? Effect.void
-          : enqueueThread(event.threadId);
+      case "provider-thread.updated": {
+        if (backgroundWorkHoldsCompletion(event.payload.pendingBackgroundTasks ?? [])) {
+          settledNoBackgroundWork.delete(event.threadId);
+          return Effect.void;
+        }
+        if (!threadSweepStates.has(event.threadId) && settledNoBackgroundWork.has(event.threadId)) {
+          return Effect.void;
+        }
+        rememberBounded(settledNoBackgroundWork, event.threadId);
+        return enqueueThread(event.threadId);
+      }
       case "turn-item.updated": {
         const item = event.payload;
         if (
@@ -1181,10 +1215,17 @@ export const make = Effect.gen(function* () {
           ? enqueueThread(event.threadId)
           : Effect.void;
       }
-      case "provider-session.updated":
-        return event.payload.status !== "starting" && event.payload.status !== "running"
-          ? enqueueThread(event.threadId)
-          : Effect.void;
+      case "provider-session.updated": {
+        if (event.payload.status === "starting" || event.payload.status === "running") {
+          settledInactiveSession.delete(event.threadId);
+          return Effect.void;
+        }
+        if (!threadSweepStates.has(event.threadId) && settledInactiveSession.has(event.threadId)) {
+          return Effect.void;
+        }
+        rememberBounded(settledInactiveSession, event.threadId);
+        return enqueueThread(event.threadId);
+      }
       case "run.updated":
         if (event.payload.status === "completed") {
           completedRunIds.set(event.threadId, event.payload.id);

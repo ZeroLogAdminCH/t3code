@@ -17,6 +17,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { routineSpan } from "@t3tools/shared/observability";
 
 import type { WorktreeSubmodules } from "@t3tools/contracts/environment";
 import {
@@ -792,7 +793,7 @@ const hasStderrLine = (stderr: string, prefixes: ReadonlyArray<string>) =>
 /** Operation of the error raised when Git cannot say whether a cwd is a work tree. */
 export const WORK_TREE_PROBE_OPERATION = "GitVcsDriver.probeWorkTree";
 
-const gitCommand = Effect.fn("GitVcsDriver.gitCommand")(
+const gitCommand = Effect.fn("GitVcsDriver.gitCommand", { attributes: routineSpan })(
   (
     process: VcsProcess.VcsProcess["Service"],
     operation: string,

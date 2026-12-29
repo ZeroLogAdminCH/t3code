@@ -21,6 +21,7 @@ import {
   VcsProcessTimeoutError,
 } from "@t3tools/contracts/vcs";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { routineSpan } from "@t3tools/shared/observability";
 import type { SourceControlProcessInput } from "@t3tools/source-control-core/server/SourceControlHost";
 
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
@@ -138,13 +139,19 @@ const gitConfigEntriesEnv = (
   const isWin = platform === "win32";
   let countKey: string | undefined;
   let extraCountKeys: string[] | undefined;
-  for (const name in env) {
-    if (isWin ? name.toUpperCase() === "GIT_CONFIG_COUNT" : name === "GIT_CONFIG_COUNT") {
-      if (countKey !== undefined) {
-        extraCountKeys ??= [countKey];
-        extraCountKeys.push(name);
+  if (!isWin) {
+    if (Object.hasOwn(env, "GIT_CONFIG_COUNT")) {
+      countKey = "GIT_CONFIG_COUNT";
+    }
+  } else {
+    for (const name in env) {
+      if (name.toUpperCase() === "GIT_CONFIG_COUNT") {
+        if (countKey !== undefined) {
+          extraCountKeys ??= [countKey];
+          extraCountKeys.push(name);
+        }
+        countKey = name;
       }
-      countKey = name;
     }
   }
   const resolvedCountKey = countKey ?? "GIT_CONFIG_COUNT";
@@ -237,10 +244,17 @@ export const unsetInheritedRepositoryEnv = (
   inherited: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
 ): NodeJS.ProcessEnv => {
-  const isWin = platform === "win32";
   const result: NodeJS.ProcessEnv = {};
+  if (platform !== "win32") {
+    for (const name of REPOSITORY_SELECTORS) {
+      if (Object.hasOwn(inherited, name)) {
+        result[name] = undefined;
+      }
+    }
+    return result;
+  }
   for (const name in inherited) {
-    if (REPOSITORY_SELECTORS.has(isWin ? name.toUpperCase() : name)) {
+    if (REPOSITORY_SELECTORS.has(name.toUpperCase())) {
       result[name] = undefined;
     }
   }
@@ -317,7 +331,7 @@ export const make = Effect.gen(function* () {
     return semaphore.withPermits(1);
   };
 
-  const spawn = Effect.fn("VcsProcess.spawn")(function* (
+  const spawn = Effect.fn("VcsProcess.spawn", { attributes: routineSpan })(function* (
     input: VcsProcessInput,
     baseError: VcsProcessErrorContext,
   ) {
@@ -411,7 +425,9 @@ export const make = Effect.gen(function* () {
       : execution;
   });
 
-  const runUnbounded = Effect.fn("VcsProcess.runUnbounded")(function* (input: VcsProcessInput) {
+  const runUnbounded = Effect.fn("VcsProcess.runUnbounded", { attributes: routineSpan })(function* (
+    input: VcsProcessInput,
+  ) {
     const baseError = {
       operation: input.operation,
       command: input.command,
@@ -489,7 +505,9 @@ export const make = Effect.gen(function* () {
     } satisfies VcsProcessOutput;
   });
 
-  const run = Effect.fn("VcsProcess.run")(function* (input: VcsProcessInput) {
+  const run = Effect.fn("VcsProcess.run", { attributes: routineSpan })(function* (
+    input: VcsProcessInput,
+  ) {
     // Even a background slot can block submit through a queued PR sweep's shared repository probe.
     if (input.command === "git" && (yield* CheckpointPreparation)) {
       return yield* runUnbounded(input);

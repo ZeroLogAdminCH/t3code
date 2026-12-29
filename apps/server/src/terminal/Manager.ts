@@ -2466,7 +2466,10 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           })),
           Effect.catch(() =>
             fallbackProcessTableSnapshot(fallbackTimeout).pipe(
-              Effect.map((fallback) => ({ ...fallback, snapshotSucceeded: false })),
+              Effect.map((fallback) => ({
+                ...fallback,
+                snapshotSucceeded: Result.isSuccess(fallback.snapshot),
+              })),
             ),
           ),
         )

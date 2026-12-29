@@ -224,7 +224,7 @@ const retainSelectDefaults = (
   return changed ? { ...capabilities, optionDescriptors } : capabilities;
 };
 
-const MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER = 16;
+const MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER = 64;
 
 function dropProviderWorkspaceSnapshot(provider: ServerProvider, cwd: string): ServerProvider {
   return provider.workspaceSnapshots?.some((snapshot) => snapshot.cwd === cwd)

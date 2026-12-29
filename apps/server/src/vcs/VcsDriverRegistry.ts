@@ -1,4 +1,5 @@
 import * as Cache from "effect/Cache";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -13,14 +14,17 @@ import {
   type VcsRepositoryIdentity,
   VcsUnsupportedOperationError,
 } from "@t3tools/contracts/vcs";
+import { routineSpan } from "@t3tools/shared/observability";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import * as VcsProjectConfig from "./VcsProjectConfig.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 
 const DETECTION_CACHE_CAPACITY = 2_048;
-// Cached hits still stat disk, so the TTL bounds only undetectable changes.
+// Cached hits still stat disk periodically, so the TTL bounds only undetectable changes.
 const DETECTION_CACHE_TTL = Duration.minutes(5);
+const POSITIVE_VERIFY_GRACE_MS = 2_000;
+const LIVE_CLOCK_EPOCH_MS = 1_000_000_000_000;
 
 export interface VcsDriverResolveInput {
   readonly cwd: string;
@@ -153,7 +157,11 @@ const make = Effect.gen(function* () {
   // A null handle is a cached "not a repository"; a null entry is one that must not be cached.
   const detectionCache = yield* Cache.makeWith<
     string,
-    | { readonly handle: VcsDriverHandle; readonly gitEntries: ReadonlyArray<boolean> }
+    | {
+        readonly handle: VcsDriverHandle;
+        readonly gitEntries: ReadonlyArray<boolean>;
+        verifiedAtMs: number;
+      }
     | { readonly handle: null }
     | null,
     VcsError
@@ -165,7 +173,8 @@ const make = Effect.gen(function* () {
         const handle = yield* detectWithDriver(kind, driver, cwd);
         if (handle === null) return (yield* hasNoGitEntry(cwd)) ? { handle } : null;
         const disk = yield* readDiskState(cwd, handle.repository);
-        return { handle, gitEntries: disk?.gitEntries ?? [] };
+        const verifiedAtMs = yield* Clock.currentTimeMillis;
+        return { handle, gitEntries: disk?.gitEntries ?? [], verifiedAtMs };
       }),
     {
       capacity: DETECTION_CACHE_CAPACITY,
@@ -176,34 +185,39 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const detect: VcsDriverRegistry["Service"]["detect"] = Effect.fn("VcsDriverRegistry.detect")(
-    function* (input) {
-      const requestedKind = yield* projectConfig.resolveKind(input);
-      const kind = normalizeDetectionKind(requestedKind);
-      // Submit must never join a speculative probe, which can be cancelled at any time.
-      if (yield* VcsProcess.CheckpointPreparation) {
-        return yield* detectWithDriver(kind, yield* get(kind), input.cwd);
+  const detect: VcsDriverRegistry["Service"]["detect"] = Effect.fn("VcsDriverRegistry.detect", {
+    attributes: routineSpan,
+  })(function* (input) {
+    const requestedKind = yield* projectConfig.resolveKind(input);
+    const kind = normalizeDetectionKind(requestedKind);
+    // Submit must never join a speculative probe, which can be cancelled at any time.
+    if (yield* VcsProcess.CheckpointPreparation) {
+      return yield* detectWithDriver(kind, yield* get(kind), input.cwd);
+    }
+    // Share cached Git probes across explicit checkpoint checks ("git") and project auto-detection.
+    const key = detectionCacheKey(input.cwd, kind);
+    const cached = yield* Cache.get(detectionCache, key);
+    if (cached === null) return null;
+    if (cached.handle === null) {
+      if (yield* hasNoGitEntry(input.cwd)) return null;
+    } else {
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (nowMs >= LIVE_CLOCK_EPOCH_MS && nowMs - cached.verifiedAtMs < POSITIVE_VERIFY_GRACE_MS) {
+        return cached.handle;
       }
-      // Share cached Git probes across explicit checkpoint checks ("git") and project auto-detection.
-      const key = detectionCacheKey(input.cwd, kind);
-      const cached = yield* Cache.get(detectionCache, key);
-      if (cached === null) return null;
-      if (cached.handle === null) {
-        if (yield* hasNoGitEntry(input.cwd)) return null;
-      } else {
-        const disk = yield* readDiskState(input.cwd, cached.handle.repository);
-        if (
-          disk?.repositoryOnDisk &&
-          disk.gitEntries.length === cached.gitEntries.length &&
-          disk.gitEntries.every((exists, index) => exists === cached.gitEntries[index])
-        ) {
-          return cached.handle;
-        }
+      const disk = yield* readDiskState(input.cwd, cached.handle.repository);
+      if (
+        disk?.repositoryOnDisk &&
+        disk.gitEntries.length === cached.gitEntries.length &&
+        disk.gitEntries.every((exists, index) => exists === cached.gitEntries[index])
+      ) {
+        cached.verifiedAtMs = nowMs;
+        return cached.handle;
       }
-      yield* Cache.invalidate(detectionCache, key);
-      return (yield* Cache.get(detectionCache, key))?.handle ?? null;
-    },
-  );
+    }
+    yield* Cache.invalidate(detectionCache, key);
+    return (yield* Cache.get(detectionCache, key))?.handle ?? null;
+  });
 
   // Like an unreadable one, a work tree Git redirects elsewhere reads as none; resolve says why.
   const detectOrNone: VcsDriverRegistry["Service"]["detect"] = (input) =>
@@ -211,24 +225,24 @@ const make = Effect.gen(function* () {
       Effect.catchTags({ VcsRepositoryDetectionError: () => Effect.succeed(null) }),
     );
 
-  const resolve: VcsDriverRegistry["Service"]["resolve"] = Effect.fn("VcsDriverRegistry.resolve")(
-    function* (input) {
-      const detected = yield* detect(input);
-      if (detected) {
-        return detected;
-      }
+  const resolve: VcsDriverRegistry["Service"]["resolve"] = Effect.fn("VcsDriverRegistry.resolve", {
+    attributes: routineSpan,
+  })(function* (input) {
+    const detected = yield* detect(input);
+    if (detected) {
+      return detected;
+    }
 
-      const requestedKind = input.requestedKind ?? "auto";
-      return yield* new VcsUnsupportedOperationError({
-        operation: "VcsDriverRegistry.resolve",
-        kind: requestedKind === "auto" ? "unknown" : requestedKind,
-        detail:
-          requestedKind === "auto"
-            ? `No supported VCS repository was detected at ${input.cwd}.`
-            : `No ${requestedKind} repository was detected at ${input.cwd}.`,
-      });
-    },
-  );
+    const requestedKind = input.requestedKind ?? "auto";
+    return yield* new VcsUnsupportedOperationError({
+      operation: "VcsDriverRegistry.resolve",
+      kind: requestedKind === "auto" ? "unknown" : requestedKind,
+      detail:
+        requestedKind === "auto"
+          ? `No supported VCS repository was detected at ${input.cwd}.`
+          : `No ${requestedKind} repository was detected at ${input.cwd}.`,
+    });
+  });
 
   return VcsDriverRegistry.of({
     get,

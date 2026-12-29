@@ -830,8 +830,8 @@ export const make = Effect.gen(function* () {
       // Wider than one summary batch, so reads that finish their cache checks at different
       // times still share batches.
       batched: { width: 100, reads: yield* Semaphore.make(100) },
-      // One read per pull request, often a CLI process, so these keep the narrower width.
-      unbatched: { width: 25, reads: yield* Semaphore.make(25) },
+      // One read per pull request, often a CLI process, so cap concurrency near the background pool.
+      unbatched: { width: 6, reads: yield* Semaphore.make(6) },
     };
     const isPaused = (pauseKey: string, atMs: number) => (pausedUntil.get(pauseKey) ?? 0) > atMs;
     // Judged once a slot is free, so a stack retry a sibling flags meanwhile still counts, and

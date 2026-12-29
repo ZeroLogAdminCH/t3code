@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- index swaps hold Git's lock, review copies need ctime, and checkout defaults read host CPU parallelism
 import { graphemePrefix } from "@t3tools/shared/graphemes";
+import { routineSpan } from "@t3tools/shared/observability";
 import * as NodeBuffer from "node:buffer";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -1995,7 +1996,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       // A hook can print more than the cap, which must not stop a push.
       const appendTruncationMarker = input.appendTruncationMarker ?? input.pushes ?? false;
 
-      const runGitCommand = Effect.fn("runGitCommand")(function* () {
+      const runGitCommand = Effect.fn("runGitCommand", { attributes: routineSpan })(function* () {
         // With allowNonZeroExit the caller classifies the failure, so it watches the hook itself.
         const prePush =
           input.pushes && !input.allowNonZeroExit ? watchPrePushHook(input.progress) : null;
@@ -3482,22 +3483,139 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }),
     },
   );
+  const LIVE_STAT_STABILITY_MS = 1_500;
+  const gitConfigEnvFingerprint = (hostEnv: NodeJS.ProcessEnv) => {
+    const gitConfigVars = Object.keys(hostEnv)
+      .filter((key) => /^GIT_CONFIG(?:$|_)/i.test(key) && hostEnv[key] !== undefined)
+      .toSorted()
+      .map((key) => `${key}=${hostEnv[key]}`);
+    return [hostEnv.HOME ?? "", hostEnv.XDG_CONFIG_HOME ?? "", ...gitConfigVars].join("\0");
+  };
+  const defaultGlobalGitConfigFiles = (hostEnv: NodeJS.ProcessEnv): Array<string> => {
+    const files: Array<string> = [];
+    if (hostEnv.GIT_CONFIG_GLOBAL) {
+      files.push(hostEnv.GIT_CONFIG_GLOBAL);
+    } else if (hostEnv.HOME) {
+      files.push(path.join(hostEnv.HOME, ".gitconfig"));
+      const xdg = hostEnv.XDG_CONFIG_HOME || path.join(hostEnv.HOME, ".config");
+      files.push(path.join(xdg, "git", "config"));
+    }
+    if (hostEnv.GIT_CONFIG_SYSTEM) {
+      files.push(hostEnv.GIT_CONFIG_SYSTEM);
+    } else if (hostPlatform !== "win32" && !hostEnv.GIT_CONFIG_NOSYSTEM) {
+      files.push("/etc/gitconfig");
+    }
+    return files;
+  };
+  const statStableInfo = (target: string, nowMs: number, isLiveClock: boolean) =>
+    Effect.promise(() =>
+      NodeFS.promises.stat(target).then(
+        (info) => {
+          const mtimeMs = info.mtimeMs;
+          const token = `${info.ino}:${info.size}:${Math.trunc(mtimeMs)}`;
+          const stable = isLiveClock && nowMs - mtimeMs >= LIVE_STAT_STABILITY_MS;
+          return { token, stable };
+        },
+        () => ({ token: "-", stable: true }),
+      ),
+    );
+
+  const primaryRemoteAbsentCache = new Map<
+    string,
+    {
+      readonly envFingerprint: string;
+      readonly files: ReadonlyArray<{ readonly filePath: string; readonly token: string }>;
+    }
+  >();
   const primaryRemoteExistsCache = yield* Cache.makeWith(
     (gitCommonDir: string) =>
       Effect.gen(function* () {
-        const path = yield* Path.Path;
+        const nowMs = yield* Clock.currentTimeMillis;
+        const isLiveClock = nowMs >= 1_000_000_000_000;
+        const hostEnv = yield* HostProcess.Environment;
+        const envFingerprint = gitConfigEnvFingerprint(hostEnv);
+        const cachedAbsent = primaryRemoteAbsentCache.get(gitCommonDir);
+        if (cachedAbsent !== undefined && cachedAbsent.envFingerprint === envFingerprint) {
+          const checks = yield* Effect.forEach(
+            cachedAbsent.files,
+            ({ filePath }) => statStableInfo(filePath, nowMs, isLiveClock),
+            { concurrency: "unbounded" },
+          );
+          if (
+            checks.every(
+              (check, index) => check.stable && check.token === cachedAbsent.files[index]!.token,
+            )
+          ) {
+            return false;
+          }
+          primaryRemoteAbsentCache.delete(gitCommonDir);
+        }
         const fetchCwd =
           path.basename(gitCommonDir) === ".git" ? path.dirname(gitCommonDir) : gitCommonDir;
-        return yield* executeGit(
+        const remoteResult = yield* executeGit(
           "GitVcsDriver.statusDetails.primaryRemoteExists",
           fetchCwd,
           ["--git-dir", gitCommonDir, "remote"],
           { allowNonZeroExit: true },
-        ).pipe(Effect.map((result) => result.exitCode === 0 && result.stdout.length > 0));
+        );
+        const exists = remoteResult.exitCode === 0 && remoteResult.stdout.length > 0;
+        if (exists || remoteResult.exitCode !== 0) {
+          primaryRemoteAbsentCache.delete(gitCommonDir);
+        } else if (isLiveClock) {
+          const watchedFiles = Array.from(
+            new Set([
+              path.join(gitCommonDir, "config"),
+              path.join(gitCommonDir, "config.worktree"),
+              path.join(gitCommonDir, "remotes"),
+              path.join(gitCommonDir, "branches"),
+              ...defaultGlobalGitConfigFiles(hostEnv),
+            ]),
+          );
+          // Skip negative caching if any watched config declares include/includeIf directives or
+          // worktreeConfig extensions that can introduce remotes from external files.
+          const hasDynamicConfig = yield* Effect.forEach(
+            watchedFiles.filter(
+              (filePath) => !filePath.endsWith("/remotes") && !filePath.endsWith("/branches"),
+            ),
+            (filePath) =>
+              Effect.promise(() =>
+                NodeFS.promises
+                  .readFile(filePath, "utf8")
+                  .then((text) => /\[\s*(?:include|includeif)\b|worktreeconfig\s*=/i.test(text))
+                  .catch(() => false),
+              ),
+            { concurrency: "unbounded" },
+          ).pipe(Effect.map((flags) => flags.some(Boolean)));
+          if (hasDynamicConfig) {
+            primaryRemoteAbsentCache.delete(gitCommonDir);
+            return exists;
+          }
+          const tracked = yield* Effect.forEach(
+            watchedFiles,
+            (filePath) =>
+              Effect.map(statStableInfo(filePath, nowMs, isLiveClock), (info) => ({
+                filePath,
+                ...info,
+              })),
+            { concurrency: "unbounded" },
+          );
+          if (tracked.every((entry) => entry.stable)) {
+            primaryRemoteAbsentCache.set(gitCommonDir, {
+              envFingerprint,
+              files: tracked.map(({ filePath, token }) => ({ filePath, token })),
+            });
+            if (primaryRemoteAbsentCache.size > 512) {
+              const oldest = primaryRemoteAbsentCache.keys().next().value;
+              if (oldest !== undefined) primaryRemoteAbsentCache.delete(oldest);
+            }
+          }
+        }
+        return exists;
       }),
     {
       capacity: 2_048,
-      // A remote added outside T3 Code must show on the next status read, so only a hit is kept.
+      // A remote added outside T3 Code must show on the next status read, so negative results
+      // rely on stat-validated primaryRemoteAbsentCache instead of an unvalidated TTL.
       timeToLive: Exit.match({
         onSuccess: (exists) => (exists ? STATUS_ORIGIN_EXISTS_CACHE_TTL : Duration.zero),
         onFailure: () => Duration.zero,
@@ -3515,6 +3633,18 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const cacheKey = commonDir ?? normalizeRepositoryPathsCacheKey(cwd);
       yield* Cache.invalidate(defaultBranchCache, cacheKey);
       yield* Cache.invalidate(primaryRemoteExistsCache, cacheKey);
+      if (commonDir !== null) {
+        primaryRemoteAbsentCache.delete(commonDir);
+        const prefix = `${commonDir}\0`;
+        for (const configKey of baseBranchConfigCache.keys()) {
+          if (configKey === commonDir || configKey.startsWith(prefix)) {
+            baseBranchConfigCache.delete(configKey);
+          }
+        }
+        for (const stampKey of baseBranchStampCache.keys()) {
+          if (stampKey.startsWith(prefix)) baseBranchStampCache.delete(stampKey);
+        }
+      }
     },
   );
 
@@ -4312,97 +4442,315 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     string,
     { readonly token: string; readonly hash: string; readonly names: ReadonlySet<string> }
   >();
+  const baseBranchConfigCache = new Map<
+    string,
+    {
+      readonly stdout: string;
+      readonly envFingerprint: string;
+      readonly files: ReadonlyArray<{ readonly filePath: string; readonly token: string }>;
+    }
+  >();
+  const looseRefDirCache = new Map<
+    string,
+    {
+      readonly token: string;
+      readonly subdirs: ReadonlyArray<string>;
+      readonly entries: ReadonlyArray<string>;
+      readonly remoteHeads: ReadonlyArray<string>;
+    }
+  >();
+  const baseBranchStampCache = new Map<
+    string,
+    {
+      readonly envFingerprint: string;
+      readonly configStdout: string;
+      readonly packedToken: string;
+      readonly reftableToken: string;
+      readonly dirTokens: ReadonlyArray<{ readonly dir: string; readonly token: string }>;
+      readonly remoteHeadTokens: ReadonlyArray<{ readonly head: string; readonly token: string }>;
+      readonly stamp: string;
+      verifiedAtMs: number;
+    }
+  >();
+  const BASE_BRANCH_STAMP_VERIFY_GRACE_MS = 2_000;
   const sha256Hex = (text: string) =>
     Effect.map(digest.digest(Digest.sha256, new TextEncoder().encode(text)), Hex.encode);
-  const readBaseBranchInputsStamp = Effect.fn("GitVcsDriverCore.readBaseBranchInputsStamp")(
-    function* (cwd: string, gitCommonDir: string) {
-      const effectiveConfig = yield* executeGit(
-        "GitVcsDriver.readBaseBranchInputsStamp",
-        cwd,
-        ["config", "--list", "-z"],
-        { allowNonZeroExit: true },
-      );
-      if (effectiveConfig.exitCode !== 0 || effectiveConfig.stdoutTruncated) return null;
-      const statToken = (target: string) =>
-        fileSystem.stat(target).pipe(
-          Effect.map(
-            (info) =>
-              `${Option.getOrElse(info.ino, () => "")}:${info.size}:${Option.match(info.mtime, {
-                onNone: () => "",
-                onSome: (mtime) => mtime.getTime(),
-              })}`,
-          ),
-          Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("-")),
-        );
-      const packedRefsPath = path.join(gitCommonDir, "packed-refs");
-      const [packedToken, reftableToken] = yield* Effect.all(
-        [statToken(packedRefsPath), statToken(path.join(gitCommonDir, "reftable", "tables.list"))],
+  const readEffectiveGitConfigCached = Effect.fnUntraced(function* (
+    cwd: string,
+    gitCommonDir: string,
+    gitDir?: string | null,
+  ) {
+    const nowMs = yield* Clock.currentTimeMillis;
+    const isLiveClock = nowMs >= 1_000_000_000_000;
+    const hostEnv = yield* HostProcess.Environment;
+    const envFingerprint = gitConfigEnvFingerprint(hostEnv);
+    const configCacheKey = `${gitCommonDir}\0${cwd}`;
+    const cachedConfig = baseBranchConfigCache.get(configCacheKey);
+    if (cachedConfig !== undefined && cachedConfig.envFingerprint === envFingerprint) {
+      const checks = yield* Effect.forEach(
+        cachedConfig.files,
+        ({ filePath }) => statStableInfo(filePath, nowMs, isLiveClock),
         { concurrency: "unbounded" },
       );
-      let packed = packedRefNames.get(gitCommonDir);
-      if (packed?.token !== packedToken) {
-        const contents =
-          packedToken === "-"
-            ? ""
-            : yield* fileSystem
-                .readFileString(packedRefsPath)
-                .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")));
-        const names = contents
-          .split("\n")
-          .map((line) => line.slice(line.indexOf(" ") + 1))
-          .filter((name) => name.startsWith("refs/heads/") || name.startsWith("refs/remotes/"));
-        packed = {
-          token: packedToken,
-          hash: yield* sha256Hex(names.join("\0")),
-          names: new Set(names),
-        };
-        packedRefNames.set(gitCommonDir, packed);
+      if (
+        checks.every(
+          (check, index) => check.stable && check.token === cachedConfig.files[index]!.token,
+        )
+      ) {
+        return cachedConfig.stdout;
       }
-      const remotesDirectory = path.join(gitCommonDir, "refs", "remotes");
-      const directories = [path.join(gitCommonDir, "refs", "heads"), remotesDirectory];
-      const looseNames: Array<string> = [];
-      const remoteHeads: Array<string> = [];
-      for (let index = 0; index < directories.length; index++) {
-        const directory = directories[index]!;
-        const entries = yield* fileSystem
-          .readDirectoryEntries(directory)
-          .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed([])));
-        for (const entry of entries.toSorted((a, b) => a.name.localeCompare(b.name))) {
-          const entryPath = path.join(directory, entry.name);
-          if (entry.type === "Directory") {
-            directories.push(entryPath);
-            continue;
-          }
-          const name = path.relative(gitCommonDir, entryPath).split(path.sep).join("/");
-          if (!packed.names.has(name)) looseNames.push(name);
-          // A remote name may contain "/", so its HEAD can sit deeper than refs/remotes/<name>.
-          if (entry.name === "HEAD" && directory.startsWith(remotesDirectory + path.sep)) {
-            remoteHeads.push(entryPath);
-          }
+    }
+    const effectiveConfig = yield* executeGit(
+      "GitVcsDriver.readBaseBranchInputsStamp",
+      cwd,
+      ["config", "--list", "--show-origin", "-z"],
+      { allowNonZeroExit: true },
+    );
+    if (effectiveConfig.exitCode !== 0 || effectiveConfig.stdoutTruncated) return null;
+    const resolvedGitDir =
+      gitDir ??
+      (yield* resolveCheckoutRepositoryPaths(cwd).pipe(
+        Effect.map((repo) => repo?.gitDir ?? null),
+        Effect.orElseSucceed(() => null),
+      ));
+    const originFiles = new Set<string>([
+      path.join(gitCommonDir, "config"),
+      path.join(gitCommonDir, "config.worktree"),
+      ...(resolvedGitDir ? [path.join(resolvedGitDir, "config.worktree")] : []),
+      ...defaultGlobalGitConfigFiles(hostEnv),
+    ]);
+    const normalizedLines: Array<string> = [];
+    let cacheable = true;
+    const parts = effectiveConfig.stdout.split("\0");
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      const origin = parts[i]!;
+      const entry = parts[i + 1]!;
+      normalizedLines.push(entry);
+      const nl = entry.indexOf("\n");
+      const entryKey = (nl === -1 ? entry : entry.slice(0, nl)).toLowerCase();
+      if (entryKey.startsWith("includeif.")) {
+        // Conditional includes (e.g. includeIf.onbranch) depend on live HEAD/branch state.
+        cacheable = false;
+      }
+      if (origin.startsWith("file:")) {
+        originFiles.add(origin.slice(5));
+      } else if (origin === "command line:") {
+        // Deterministic from executeGit args and GIT_CONFIG_PARAMETERS/COUNT/KEY/VALUE in envFingerprint.
+      } else if (origin.length > 0) {
+        cacheable = false;
+      }
+    }
+    const configStdout = normalizedLines.join("\0");
+    if (cacheable && isLiveClock) {
+      const trackedFiles = yield* Effect.forEach(
+        Array.from(originFiles),
+        (filePath) =>
+          Effect.map(statStableInfo(filePath, nowMs, isLiveClock), (info) => ({
+            filePath,
+            ...info,
+          })),
+        { concurrency: "unbounded" },
+      );
+      if (trackedFiles.every((file) => file.stable)) {
+        baseBranchConfigCache.set(configCacheKey, {
+          stdout: configStdout,
+          envFingerprint,
+          files: trackedFiles.map(({ filePath, token }) => ({ filePath, token })),
+        });
+        if (baseBranchConfigCache.size > 512) {
+          const oldest = baseBranchConfigCache.keys().next().value;
+          if (oldest !== undefined) baseBranchConfigCache.delete(oldest);
         }
       }
-      const remoteHeadTargets = yield* Effect.forEach(
-        remoteHeads,
-        (head) =>
-          fileSystem.readFileString(head).pipe(
-            Effect.map((target) => `${head}=${target}`),
+    }
+    return configStdout;
+  });
+
+  const readBaseBranchInputsStamp = Effect.fn("GitVcsDriverCore.readBaseBranchInputsStamp", {
+    attributes: routineSpan,
+  })(function* (cwd: string, gitCommonDir: string) {
+    const nowMs = yield* Clock.currentTimeMillis;
+    const isLiveClock = nowMs >= 1_000_000_000_000;
+    const hostEnv = yield* HostProcess.Environment;
+    const envFingerprint = gitConfigEnvFingerprint(hostEnv);
+    // Scope the short stamp grace per checkout and config environment so linked worktrees with
+    // distinct config.worktree overrides never share an unverified shortcut.
+    const stampCacheKey = `${gitCommonDir}\0${cwd}`;
+    const cachedStampEarly = baseBranchStampCache.get(stampCacheKey);
+    if (
+      hostPlatform !== "win32" &&
+      isLiveClock &&
+      cachedStampEarly !== undefined &&
+      cachedStampEarly.envFingerprint === envFingerprint &&
+      nowMs - cachedStampEarly.verifiedAtMs < BASE_BRANCH_STAMP_VERIFY_GRACE_MS
+    ) {
+      return cachedStampEarly.stamp;
+    }
+    const statInfo = (target: string) => statStableInfo(target, nowMs, isLiveClock);
+    const statToken = (target: string) => Effect.map(statInfo(target), ({ token }) => token);
+
+    const configStdout = yield* readEffectiveGitConfigCached(cwd, gitCommonDir);
+    if (configStdout === null) return null;
+
+    const packedRefsPath = path.join(gitCommonDir, "packed-refs");
+    const [packedToken, reftableToken] = yield* Effect.all(
+      [statToken(packedRefsPath), statToken(path.join(gitCommonDir, "reftable", "tables.list"))],
+      { concurrency: "unbounded" },
+    );
+
+    const cachedStamp = baseBranchStampCache.get(stampCacheKey);
+    if (
+      hostPlatform !== "win32" &&
+      cachedStamp !== undefined &&
+      cachedStamp.envFingerprint === envFingerprint &&
+      cachedStamp.configStdout === configStdout &&
+      cachedStamp.packedToken === packedToken &&
+      cachedStamp.reftableToken === reftableToken
+    ) {
+      const [dirChecks, headChecks] = yield* Effect.all([
+        Effect.forEach(cachedStamp.dirTokens, ({ dir }) => statInfo(dir), {
+          concurrency: "unbounded",
+        }),
+        Effect.forEach(cachedStamp.remoteHeadTokens, ({ head }) => statInfo(head), {
+          concurrency: "unbounded",
+        }),
+      ]);
+      if (
+        dirChecks.every(
+          (check, index) => check.stable && check.token === cachedStamp.dirTokens[index]!.token,
+        ) &&
+        headChecks.every(
+          (check, index) =>
+            check.stable && check.token === cachedStamp.remoteHeadTokens[index]!.token,
+        )
+      ) {
+        cachedStamp.verifiedAtMs = nowMs;
+        return cachedStamp.stamp;
+      }
+    }
+
+    let packed = packedRefNames.get(gitCommonDir);
+    if (packed?.token !== packedToken) {
+      const contents =
+        packedToken === "-"
+          ? ""
+          : yield* fileSystem
+              .readFileString(packedRefsPath)
+              .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")));
+      const names = contents
+        .split("\n")
+        .map((line) => line.slice(line.indexOf(" ") + 1))
+        .filter((name) => name.startsWith("refs/heads/") || name.startsWith("refs/remotes/"));
+      packed = {
+        token: packedToken,
+        hash: yield* sha256Hex(names.join("\0")),
+        names: new Set(names),
+      };
+      packedRefNames.set(gitCommonDir, packed);
+    }
+    const remotesDirectory = path.join(gitCommonDir, "refs", "remotes");
+    const directories = [path.join(gitCommonDir, "refs", "heads"), remotesDirectory];
+    const looseNames: Array<string> = [];
+    const remoteHeads: Array<string> = [];
+    const dirTokens: Array<{
+      readonly dir: string;
+      readonly token: string;
+      readonly stable: boolean;
+    }> = [];
+    for (let index = 0; index < directories.length; index++) {
+      const directory = directories[index]!;
+      const dirInfo =
+        hostPlatform !== "win32" ? yield* statInfo(directory) : { token: "", stable: false };
+      if (hostPlatform !== "win32") {
+        dirTokens.push({ dir: directory, token: dirInfo.token, stable: dirInfo.stable });
+      }
+      const cachedDir =
+        hostPlatform !== "win32" && dirInfo.stable ? looseRefDirCache.get(directory) : undefined;
+      if (cachedDir !== undefined && cachedDir.token === dirInfo.token) {
+        for (const sub of cachedDir.subdirs) directories.push(sub);
+        for (const name of cachedDir.entries) {
+          if (!packed.names.has(name)) looseNames.push(name);
+        }
+        for (const head of cachedDir.remoteHeads) remoteHeads.push(head);
+        continue;
+      }
+      const entries = yield* fileSystem
+        .readDirectoryEntries(directory)
+        .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed([])));
+      const subdirs: Array<string> = [];
+      const dirEntryNames: Array<string> = [];
+      const dirRemoteHeads: Array<string> = [];
+      for (const entry of entries.toSorted((a, b) => a.name.localeCompare(b.name))) {
+        const entryPath = path.join(directory, entry.name);
+        if (entry.type === "Directory") {
+          directories.push(entryPath);
+          subdirs.push(entryPath);
+          continue;
+        }
+        const name = path.relative(gitCommonDir, entryPath).split(path.sep).join("/");
+        dirEntryNames.push(name);
+        if (!packed.names.has(name)) looseNames.push(name);
+        // A remote name may contain "/", so its HEAD can sit deeper than refs/remotes/<name>.
+        if (entry.name === "HEAD" && directory.startsWith(remotesDirectory + path.sep)) {
+          remoteHeads.push(entryPath);
+          dirRemoteHeads.push(entryPath);
+        }
+      }
+      if (hostPlatform !== "win32" && dirInfo.stable && dirInfo.token !== "-") {
+        looseRefDirCache.set(directory, {
+          token: dirInfo.token,
+          subdirs,
+          entries: dirEntryNames,
+          remoteHeads: dirRemoteHeads,
+        });
+        if (looseRefDirCache.size > 2_048) {
+          const oldest = looseRefDirCache.keys().next().value;
+          if (oldest !== undefined) looseRefDirCache.delete(oldest);
+        }
+      }
+    }
+    const remoteHeadInfo = yield* Effect.forEach(
+      remoteHeads,
+      (head) =>
+        Effect.gen(function* () {
+          const info = yield* statInfo(head);
+          const target = yield* fileSystem.readFileString(head).pipe(
+            Effect.map((content) => `${head}=${content}`),
             Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(`${head}=-`)),
-          ),
-        { concurrency: "unbounded" },
-      );
-      // Hashed: names alone reach ~1 MB in busy repositories, and keys behind a stale stamp
-      // linger in the cache until its capacity evicts them.
-      return yield* sha256Hex(
-        [
-          effectiveConfig.stdout,
-          packed.hash,
-          reftableToken,
-          ...looseNames,
-          ...remoteHeadTargets,
-        ].join("\0"),
-      );
-    },
-  );
+          );
+          return [info, target] as const;
+        }),
+      { concurrency: "unbounded" },
+    );
+    const remoteHeadTargets = remoteHeadInfo.map(([, target]) => target);
+    const stamp = yield* sha256Hex(
+      [configStdout, packed.hash, reftableToken, ...looseNames, ...remoteHeadTargets].join("\0"),
+    );
+    if (
+      hostPlatform !== "win32" &&
+      dirTokens.every((d) => d.stable) &&
+      remoteHeadInfo.every(([info]) => info.stable)
+    ) {
+      baseBranchStampCache.set(stampCacheKey, {
+        envFingerprint,
+        configStdout,
+        packedToken,
+        reftableToken,
+        dirTokens: dirTokens.map(({ dir, token }) => ({ dir, token })),
+        remoteHeadTokens: remoteHeads.map((head, index) => ({
+          head,
+          token: remoteHeadInfo[index]![0].token,
+        })),
+        stamp,
+        verifiedAtMs: nowMs,
+      });
+      if (baseBranchStampCache.size > 512) {
+        const oldest = baseBranchStampCache.keys().next().value;
+        if (oldest !== undefined) baseBranchStampCache.delete(oldest);
+      }
+    }
+    return stamp;
+  });
   const readCurrentBaseBranchInputsStamp = Effect.fnUntraced(function* (cwd: string) {
     const gitCommonDir = (yield* resolveRepositoryPaths(cwd).pipe(Effect.orElseSucceed(() => null)))
       ?.gitCommonDir;
@@ -4433,37 +4781,37 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }),
     },
   );
-  const resolveBaseBranchForNoUpstream = Effect.fn("resolveBaseBranchForNoUpstream.cached")(
-    function* (
-      cwd: string,
-      refName: string,
-      options?: { readonly allowRemoteOfCurrent?: boolean },
-    ) {
-      const key = { cwd: normalizeRepositoryPathsCacheKey(cwd), refName };
-      const allowRemoteOfCurrent = options?.allowRemoteOfCurrent === true;
-      const cacheKey = new BaseBranchCacheKey({ ...key, allowRemoteOfCurrent });
-      const cached = yield* Cache.getOption(baseBranchCache, cacheKey);
-      if (Option.isSome(cached)) {
-        const inputsStamp = yield* readCurrentBaseBranchInputsStamp(cwd);
-        if (inputsStamp !== null && inputsStamp === cached.value.inputsStamp) {
-          return cached.value.base;
-        }
-        yield* Cache.invalidate(baseBranchCache, cacheKey);
+  const resolveBaseBranchForNoUpstream = Effect.fn("resolveBaseBranchForNoUpstream.cached", {
+    attributes: routineSpan,
+  })(function* (
+    cwd: string,
+    refName: string,
+    options?: { readonly allowRemoteOfCurrent?: boolean },
+  ) {
+    const key = { cwd: normalizeRepositoryPathsCacheKey(cwd), refName };
+    const allowRemoteOfCurrent = options?.allowRemoteOfCurrent === true;
+    const cacheKey = new BaseBranchCacheKey({ ...key, allowRemoteOfCurrent });
+    const cached = yield* Cache.getOption(baseBranchCache, cacheKey);
+    if (Option.isSome(cached)) {
+      const inputsStamp = yield* readCurrentBaseBranchInputsStamp(cwd);
+      if (inputsStamp !== null && inputsStamp === cached.value.inputsStamp) {
+        return cached.value.base;
       }
-      const entry = yield* Cache.get(baseBranchCache, cacheKey);
-      // A fallback forced by a failed remote lookup must not outlive the failure.
-      if (entry.degraded || entry.inputsStamp === null) {
-        yield* Cache.invalidate(baseBranchCache, cacheKey);
-      } else if (!entry.dependsOnRemoteOfCurrent) {
-        yield* Cache.set(
-          baseBranchCache,
-          new BaseBranchCacheKey({ ...key, allowRemoteOfCurrent: !allowRemoteOfCurrent }),
-          entry,
-        );
-      }
-      return entry.base;
-    },
-  );
+      yield* Cache.invalidate(baseBranchCache, cacheKey);
+    }
+    const entry = yield* Cache.get(baseBranchCache, cacheKey);
+    // A fallback forced by a failed remote lookup must not outlive the failure.
+    if (entry.degraded || entry.inputsStamp === null) {
+      yield* Cache.invalidate(baseBranchCache, cacheKey);
+    } else if (!entry.dependsOnRemoteOfCurrent) {
+      yield* Cache.set(
+        baseBranchCache,
+        new BaseBranchCacheKey({ ...key, allowRemoteOfCurrent: !allowRemoteOfCurrent }),
+        entry,
+      );
+    }
+    return entry.base;
+  });
 
   const computeAheadCountAgainstBase = Effect.fn("computeAheadCountAgainstBase")(function* (
     cwd: string,
@@ -5355,11 +5703,47 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const hostEnv = yield* HostProcess.Environment;
     // Only `git config` honors `GIT_CONFIG`; `status` and `update-index` read the full config stack.
     const configEnv: NodeJS.ProcessEnv = { GIT_CONFIG: undefined };
+    let hasGitConfigEnv = false;
     for (const key of Object.keys(hostEnv)) {
-      if (key.toUpperCase() === "GIT_CONFIG") configEnv[key] = undefined;
+      if (key.toUpperCase() === "GIT_CONFIG") {
+        configEnv[key] = undefined;
+        if (hostEnv[key] !== undefined) hasGitConfigEnv = true;
+      }
     }
-    const [configResult, paths] = yield* Effect.all(
-      [
+    const STATUS_CONFIG_KEY_RE =
+      /^(?:status\.showuntrackedfiles|core\.(?:trustctime|checkstat|fsmonitor|untrackedcache))$/;
+    // Fast-path indexPath + status config when at a validated checkout root without pinHead or
+    // custom GIT_INDEX_FILE/GIT_DIR/GIT_WORK_TREE overrides.
+    const fastLayout =
+      !pinHead &&
+      hostEnv.GIT_INDEX_FILE === undefined &&
+      hostEnv.GIT_DIR === undefined &&
+      hostEnv.GIT_WORK_TREE === undefined
+        ? yield* Effect.gen(function* () {
+            const repo = yield* resolveCheckoutRepositoryPaths(cwd);
+            if (
+              repo === null ||
+              repo.gitDir === null ||
+              repo.worktreeRoot === null ||
+              repo.physicalCwd === null
+            ) {
+              return null;
+            }
+            const head = yield* readCheckoutHead(cwd, repo).pipe(
+              Effect.orElseSucceed(() => undefined),
+            );
+            return head === undefined
+              ? null
+              : {
+                  index: path.join(repo.gitDir, "index"),
+                  commonDir: repo.gitCommonDir,
+                  root: repo.worktreeRoot,
+                  gitDir: repo.gitDir,
+                };
+          }).pipe(Effect.orElseSucceed(() => null))
+        : null;
+    const readInitialStatusConfig = () => {
+      const runDirectConfig = () =>
         executeGit(
           "GitVcsDriver.statusDetails.config",
           cwd,
@@ -5370,16 +5754,45 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             "^(status\\.showuntrackedfiles|core\\.(trustctime|checkstat|fsmonitor|untrackedcache))$",
           ],
           { allowNonZeroExit: true, env: configEnv },
-        ).pipe(Effect.orElseSucceed(() => null)),
-        readPaths(
-          "--path-format=absolute",
-          "--git-path",
-          "index",
-          "--git-common-dir",
-          "--show-toplevel",
-          "--absolute-git-dir",
-          ...(pinHead ? ["--verify", "--quiet", "HEAD"] : []),
+        ).pipe(Effect.orElseSucceed(() => null));
+      if (hasGitConfigEnv || fastLayout === null) return runDirectConfig();
+      return readEffectiveGitConfigCached(cwd, fastLayout.commonDir, fastLayout.gitDir).pipe(
+        Effect.flatMap((fullConfig) =>
+          fullConfig === null
+            ? runDirectConfig()
+            : Effect.succeed({
+                exitCode: 0,
+                stdout: fullConfig
+                  .split("\0")
+                  .filter((entry) => {
+                    const nl = entry.indexOf("\n");
+                    const key = (nl === -1 ? entry : entry.slice(0, nl)).toLowerCase();
+                    return STATUS_CONFIG_KEY_RE.test(key);
+                  })
+                  .join("\0"),
+              }),
         ),
+        Effect.orElseSucceed(() => null),
+      );
+    };
+    const [configResult, paths] = yield* Effect.all(
+      [
+        readInitialStatusConfig(),
+        fastLayout !== null
+          ? Effect.succeed({
+              exitCode: 0,
+              stdout: `${fastLayout.index}\n${fastLayout.commonDir}\n${fastLayout.root}\n${fastLayout.gitDir}\n`,
+              stderr: "",
+            })
+          : readPaths(
+              "--path-format=absolute",
+              "--git-path",
+              "index",
+              "--git-common-dir",
+              "--show-toplevel",
+              "--absolute-git-dir",
+              ...(pinHead ? ["--verify", "--quiet", "HEAD"] : []),
+            ),
       ],
       { concurrency: "unbounded" },
     );
@@ -10391,7 +10804,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       input.cwd,
       ["config", input.key, input.value],
       { writesSharedConfig: true },
-    ).pipe(retryWhileConfigLocked);
+    ).pipe(
+      retryWhileConfigLocked,
+      Effect.ensuring(invalidateStatusStaticCaches(input.cwd).pipe(Effect.ignore)),
+    );
   });
 
   // Git refuses, or resolves to nothing, a name that a branch and a tag share.
@@ -13039,6 +13455,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     execute,
     status,
     readCurrentBranch: Effect.fnUntraced(function* (cwd) {
+      const repository = yield* resolveRepositoryPaths(cwd).pipe(Effect.orElseSucceed(() => null));
+      if (repository !== null) {
+        return yield* readLiveCurrentBranch("GitVcsDriver.readCurrentBranch", cwd, repository);
+      }
       return yield* readCurrentBranch("GitVcsDriver.readCurrentBranch", cwd);
     }),
     statusDetails,

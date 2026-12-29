@@ -583,7 +583,22 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
 
   const resolve: RepositoryIdentityResolver["Service"]["resolve"] = Effect.fnUntraced(
     function* (cwd, options) {
-      if (options?.refresh) yield* Cache.invalidate(repositoryRootCache, cwd);
+      if (options?.refresh) {
+        const existingKey = Option.getOrUndefined(yield* Cache.getOption(repositoryRootCache, cwd));
+        if (existingKey !== undefined && existingKey !== null && cwd === existingKey.rootPath) {
+          const existingIdentity = Option.getOrUndefined(
+            yield* Cache.getOption(repositoryIdentityCache, existingKey),
+          );
+          if (
+            existingIdentity instanceof Unresolved &&
+            existingIdentity.stamp !== undefined &&
+            existingIdentity.stamp === (yield* configStamp(existingKey))
+          ) {
+            return null;
+          }
+        }
+        yield* Cache.invalidate(repositoryRootCache, cwd);
+      }
       const cacheKey = yield* Cache.get(repositoryRootCache, cwd);
       if (cacheKey === null) return null;
       if (options?.refresh) yield* Cache.invalidate(repositoryIdentityCache, cacheKey);
