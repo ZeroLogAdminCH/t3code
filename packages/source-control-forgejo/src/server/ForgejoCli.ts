@@ -402,7 +402,8 @@ export const make = Effect.gen(function* () {
         ),
         Effect.orElseSucceed(() => ""),
       );
-      if (options?.bypassCache !== true && statToken.length > 0) {
+      const vcsStatCachesEnabled = (yield* HostProcess.Environment).T3CODE_VCS_STAT_CACHES !== "0";
+      if (vcsStatCachesEnabled && options?.bypassCache !== true && statToken.length > 0) {
         const cached = keysCache.get(path);
         if (cached !== undefined && cached.token === statToken) {
           return cached.value;
@@ -428,7 +429,7 @@ export const make = Effect.gen(function* () {
           reason: "authentication",
           detail: "fj authentication storage is invalid. Authenticate again with fj.",
         });
-      if (statToken.length > 0) {
+      if (vcsStatCachesEnabled && statToken.length > 0) {
         keysCache.set(path, { token: statToken, value: decoded.success });
       }
       return decoded.success;

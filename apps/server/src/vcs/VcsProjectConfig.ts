@@ -8,6 +8,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { VcsDriverKind, type VcsDriverKind as VcsDriverKindType } from "@t3tools/contracts/vcs";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { routineSpan } from "@t3tools/shared/observability";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 
@@ -166,7 +167,8 @@ export const make = Effect.gen(function* () {
     }
 
     const nowMs = yield* Clock.currentTimeMillis;
-    const useCache = nowMs >= LIVE_CLOCK_EPOCH_MS && input.refresh !== true;
+    const vcsStatCachesEnabled = (yield* HostProcess.Environment).T3CODE_VCS_STAT_CACHES !== "0";
+    const useCache = vcsStatCachesEnabled && nowMs >= LIVE_CLOCK_EPOCH_MS && input.refresh !== true;
     if (useCache) {
       const cached = resolvedCache.get(input.cwd);
       if (cached !== undefined && cached.expiresAtMs > nowMs) {
@@ -192,7 +194,7 @@ export const make = Effect.gen(function* () {
             }),
           );
 
-    if (nowMs >= LIVE_CLOCK_EPOCH_MS) {
+    if (vcsStatCachesEnabled && nowMs >= LIVE_CLOCK_EPOCH_MS) {
       resolvedCache.delete(input.cwd);
       resolvedCache.set(input.cwd, {
         kind,

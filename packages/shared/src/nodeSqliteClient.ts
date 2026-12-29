@@ -541,6 +541,8 @@ const isNoTransactionError = (error: SqlError.SqlError): boolean => {
 
 // SQLite ends a transaction itself on errors like SQLITE_FULL or SQLITE_IOERR, leaving its ROLLBACK moot.
 // A savepoint rollback still fails then, so an enclosing transaction cannot go on writing outside one.
+const isDeferredBeginEnabled = (): boolean => process.env.T3CODE_SQLITE_DEFERRED_BEGIN !== "0";
+
 const quietRollback = (
   sql: string,
   effect: Effect.Effect<ReadonlyArray<any>, SqlError.SqlError>,
@@ -948,7 +950,9 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         // Read snapshots need deferred BEGIN; readonly connections reject IMMEDIATE and EXCLUSIVE.
         const statement = readOnly && /^\s*BEGIN\b/i.test(sql) ? "BEGIN" : sql;
         const effect = Effect.suspend(() => {
+          const deferBegin = isDeferredBeginEnabled();
           if (
+            deferBegin &&
             /^\s*BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?\s*$/i.test(statement) &&
             !inTransaction
           ) {
@@ -956,11 +960,11 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             inTransaction = true;
             return Effect.succeed([]);
           }
-          if (!readOnly && /^SAVEPOINT effect_sql_\d+$/.test(statement)) {
+          if (deferBegin && !readOnly && /^SAVEPOINT effect_sql_\d+$/.test(statement)) {
             pendingSavepoints.push(statement);
             return Effect.succeed([]);
           }
-          if (!readOnly) {
+          if (deferBegin && !readOnly) {
             const release = /^RELEASE SAVEPOINT (effect_sql_\d+)$/.exec(statement);
             if (release !== null) {
               const pendingIndex = pendingSavepoints.lastIndexOf(`SAVEPOINT ${release[1]}`);

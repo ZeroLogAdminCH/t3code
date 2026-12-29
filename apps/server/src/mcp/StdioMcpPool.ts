@@ -6,6 +6,9 @@ import type { Catalog, Connect, Connection, Message } from "./StdioMcp.ts";
 const BROWSER_MCP_PATTERN =
   /(?:@playwright\/mcp|chrome-devtools-mcp|playwright-mcp|puppeteer-mcp)/i;
 
+const SENSITIVE_COMMUNICATION_MCP_PATTERN =
+  /(?:^|[\s/\\._:-])(?:jarvis-?mail|mail|e-?mail|imap|smtp|pop3|gmail|outlook|protonmail|fastmail|whatsapp|telegram|slack|discord|signal|matrix|irc|teams|sms|mms|phone|voip|voice|telephony|messenger|chat-?bridge)(?:$|[\s/\\._:-])/i;
+
 /** Browser MCP servers hold per-thread tabs and must never be pooled or aggressively rested. */
 export function isBrowserMcpTransport(transport: Pick<McpStdioTransport, "command" | "args">) {
   const joined = [transport.command, ...transport.args].join("\n");
@@ -13,8 +16,51 @@ export function isBrowserMcpTransport(transport: Pick<McpStdioTransport, "comman
 }
 
 /**
- * Only servers that explicitly declare statelessness or exclusively read-only tools are
- * automatically eligible for cross-thread pooling without explicit opt-in.
+ * Mail, messaging, and telephony MCP servers hold user credentials or communication side effects
+ * and must never be pooled across threads, even if `shared: true` is set.
+ */
+export function isSensitiveCommunicationMcpTransport(
+  transport: Pick<McpStdioTransport, "command" | "args">,
+  serverName?: string,
+) {
+  const joined = [serverName ?? "", transport.command, ...transport.args].join("\n");
+  return SENSITIVE_COMMUNICATION_MCP_PATTERN.test(joined);
+}
+
+/** Inspects a cached MCP catalog for communication/mail tool names regardless of server alias. */
+export function hasSensitiveCommunicationCatalogTools(catalog: Catalog | undefined): boolean {
+  if (catalog === undefined) return false;
+  for (const page of Object.values(catalog.pages)) {
+    if (!Predicate.isReadonlyObject(page)) continue;
+    const result = Predicate.isReadonlyObject(page.result) ? page.result : undefined;
+    const tools = result?.tools;
+    if (!Array.isArray(tools)) continue;
+    for (const tool of tools) {
+      if (!Predicate.isReadonlyObject(tool)) continue;
+      if (typeof tool.name === "string" && SENSITIVE_COMMUNICATION_MCP_PATTERN.test(tool.name)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true only when a discovered catalog exists, its tool list has been inspected, and none
+ * of its declared tools match mail/messaging/telephony patterns.
+ */
+export function hasVerifiedSafeCatalogTools(catalog: Catalog | undefined): boolean {
+  if (catalog === undefined) return false;
+  if (hasSensitiveCommunicationCatalogTools(catalog)) return false;
+  const toolsPage = catalog.pages['["tools/list",null]'];
+  if (!Predicate.isReadonlyObject(toolsPage)) return false;
+  const result = Predicate.isReadonlyObject(toolsPage.result) ? toolsPage.result : undefined;
+  return Array.isArray(result?.tools) && result.nextCursor == null;
+}
+
+/**
+ * Helper describing whether a server's cached catalog declares statelessness or exclusively
+ * read-only tools. Callers must still explicitly opt in via `transport.shared` to pool a server.
  */
 export function isPoolableStdioCatalog(catalog: Catalog | undefined): boolean {
   if (catalog === undefined) return false;
@@ -36,14 +82,44 @@ export function isPoolableStdioCatalog(catalog: Catalog | undefined): boolean {
   });
 }
 
+/**
+ * Only explicitly opted-in stdio MCP servers (`shared: true | "global"`) with a verified safe
+ * discovered catalog and no sensitive credential env vars may be pooled across threads. Browser
+ * and mail/communication servers (by name, path, args, or catalog tool names) are never pooled,
+ * and `T3CODE_STDIO_MCP_POOL=0` disables pooling globally.
+ */
 export function shouldPoolStdioServer(
   transport: McpStdioTransport,
-  catalog: Catalog | undefined,
+  catalog?: Catalog,
+  serverName?: string,
+  env: NodeJS.ProcessEnv = process.env,
 ): boolean {
+  if (env.T3CODE_STDIO_MCP_POOL === "0" || process.env.T3CODE_STDIO_MCP_POOL === "0") return false;
   if (isBrowserMcpTransport(transport)) return false;
+  if (isSensitiveCommunicationMcpTransport(transport, serverName)) return false;
+  if (!hasVerifiedSafeCatalogTools(catalog)) return false;
+  if (transport.env.some((entry) => entry.sensitive)) return false;
   if (transport.shared === false) return false;
-  if (transport.shared === true || transport.shared === "global") return true;
-  return isPoolableStdioCatalog(catalog);
+  return transport.shared === true || transport.shared === "global";
+}
+
+/**
+ * Whether a stdio MCP route may rest its idle child process and restart transparently on the next
+ * call (covers explicitly shared servers plus non-sensitive stateless/read-only dedicated servers).
+ */
+export function isIdleRestEligibleStdioServer(
+  transport: McpStdioTransport,
+  catalog?: Catalog,
+  serverName?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (env.T3CODE_STDIO_MCP_POOL === "0" || process.env.T3CODE_STDIO_MCP_POOL === "0") return false;
+  if (isBrowserMcpTransport(transport)) return false;
+  if (isSensitiveCommunicationMcpTransport(transport, serverName)) return false;
+  if (hasSensitiveCommunicationCatalogTools(catalog)) return false;
+  return (
+    shouldPoolStdioServer(transport, catalog, serverName, env) || isPoolableStdioCatalog(catalog)
+  );
 }
 
 const DEFAULT_POOL_IDLE_MS = 60_000;
@@ -79,6 +155,7 @@ interface PooledEntry {
 }
 
 const pool = new Map<string, PooledEntry>();
+const revokedPoolKeys = new Set<string>();
 let nextLeaseId = 1;
 
 function clearEntryTimer(entry: PooledEntry): void {
@@ -123,8 +200,21 @@ function scheduleEntryIdle(entry: PooledEntry): void {
   entry.idleTimer.unref?.();
 }
 
+/**
+ * Permanently revokes a pool key for this process and disposes any active shared child so neither
+ * new routes nor existing pooled connect closures can re-enter the pool on reconnect.
+ */
+export function revokePooledStdioKey(poolKey: string): void {
+  revokedPoolKeys.add(poolKey);
+  const entry = pool.get(poolKey);
+  if (entry !== undefined) {
+    disposeEntry(entry);
+  }
+}
+
 /** Closes all pooled stdio MCP child processes (used on shutdown and in tests). */
 export function closeAllPooledStdioConnections(): void {
+  revokedPoolKeys.clear();
   for (const entry of Array.from(pool.values())) {
     disposeEntry(entry);
   }
@@ -138,8 +228,12 @@ export function makePooledStdioConnect(
   poolKey: string,
   rawConnect: Connect,
   idleMs = DEFAULT_POOL_IDLE_MS,
+  fallbackConnect?: Connect,
 ): Connect {
   return async (push) => {
+    if (revokedPoolKeys.has(poolKey) || process.env.T3CODE_STDIO_MCP_POOL === "0") {
+      return (fallbackConnect ?? rawConnect)(push);
+    }
     let entry = pool.get(poolKey);
     if (entry !== undefined && (entry.disposed || entry.connection?.closed)) {
       disposeEntry(entry);
