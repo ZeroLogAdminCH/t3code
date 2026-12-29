@@ -252,13 +252,16 @@ const make = Effect.gen(function* () {
     const { databaseBytes, reclaimableBytes } = yield* readPages;
     const steps = yield* Effect.scoped(
       Effect.gen(function* () {
+        if (databaseBytes - reclaimableBytes < MIN_BYTES_TO_PRUNE_STEPS) return NO_STEPS_PRUNED;
         // Subscribed before the read, so a change between the two is not missed.
         const changes = yield* settings.subscribeChanges;
         const { deleteOldToolCalls } = yield* settings.getSettings;
-        if (!deleteOldToolCalls || databaseBytes - reclaimableBytes < MIN_BYTES_TO_PRUNE_STEPS)
-          return NO_STEPS_PRUNED;
+        if (!deleteOldToolCalls) {
+          // Always prune finished step nodes (lossless; ProjectionStore rebuilds them from turn items).
+          return yield* maintenance.pruneSteps({ betweenPages, includeLossy: false });
+        }
         // A pass can take hours at this pace, so turning the setting off ends it.
-        return yield* maintenance.pruneSteps({ betweenPages }).pipe(
+        return yield* maintenance.pruneSteps({ betweenPages, includeLossy: true }).pipe(
           Effect.raceFirst(
             changes.pipe(
               Stream.filter((next) => !next.deleteOldToolCalls),

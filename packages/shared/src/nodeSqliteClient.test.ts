@@ -235,7 +235,8 @@ it.effect("coalesces savepoints with queries and preserves nested rollback", () 
       yield* sql.withTransaction(
         Effect.forEach(Array.from({ length: 53 }), () => sql.withTransaction(Effect.void)),
       );
-      assert.equal(messages.mock.calls.length, 2);
+      // Empty transactions elide deferred BEGIN, nested savepoints, and COMMIT without worker IPC.
+      assert.equal(messages.mock.calls.length, 0);
 
       yield* sql.withTransaction(
         Effect.gen(function* () {
@@ -1013,4 +1014,115 @@ it.effect("fails with the statement error when SQLite already rolled the transac
     assert.isTrue(Exit.hasFails(exit), String(exit));
     assert.isFalse(Exit.hasDies(exit), String(exit));
   }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect(
+  "poisons a transaction when deferred BEGIN IMMEDIATE fails so caught errors cannot autocommit",
+  () =>
+    Effect.gen(function* () {
+      const { filename, other } = yield* makeTempDatabase;
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE entries(name TEXT)`;
+        yield* sql`PRAGMA busy_timeout = 0`;
+        other.exec("BEGIN IMMEDIATE; UPDATE counters SET value = 99 WHERE id = 1");
+        let secondFailed = false;
+        const txExit = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const firstExit = yield* Effect.exit(sql`INSERT INTO entries VALUES ('first')`);
+              assert.isTrue(Exit.isFailure(firstExit));
+              // Release the external writer lock before the second statement runs inside the same tx.
+              other.exec("ROLLBACK");
+              const secondExit = yield* Effect.exit(sql`INSERT INTO entries VALUES ('second')`);
+              secondFailed = Exit.isFailure(secondExit);
+            }),
+          )
+          .pipe(Effect.exit);
+        assert.isTrue(
+          secondFailed,
+          "Second statement in failed-BEGIN transaction must be rejected",
+        );
+        assert.isTrue(Exit.isFailure(txExit), "COMMIT on a poisoned transaction must fail");
+        assert.deepEqual(yield* sql`SELECT name FROM entries`, []);
+        // Subsequent transactions must recover cleanly after COMMIT clears worker poison.
+        yield* sql.withTransaction(sql`INSERT INTO entries VALUES ('after-commit-recovery')`);
+        // Also verify the uncaught-error ROLLBACK path clears worker poison for later transactions.
+        other.exec("BEGIN IMMEDIATE; UPDATE counters SET value = 100 WHERE id = 1");
+        const rollbackTxExit = yield* sql
+          .withTransaction(sql`INSERT INTO entries VALUES ('will-rollback')`)
+          .pipe(Effect.exit);
+        other.exec("ROLLBACK");
+        assert.isTrue(Exit.isFailure(rollbackTxExit));
+        yield* sql.withTransaction(sql`INSERT INTO entries VALUES ('after-rollback-recovery')`);
+        assert.deepEqual(yield* sql`SELECT name FROM entries ORDER BY rowid`, [
+          { name: "after-commit-recovery" },
+          { name: "after-rollback-recovery" },
+        ]);
+      }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "poisons concurrent in-flight worker statements when deferred BEGIN IMMEDIATE fails",
+  () =>
+    Effect.gen(function* () {
+      const { filename, other } = yield* makeTempDatabase;
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE entries(name TEXT)`;
+        yield* sql`PRAGMA busy_timeout = 0`;
+        other.exec("BEGIN IMMEDIATE; UPDATE counters SET value = 99 WHERE id = 1");
+        const txExit = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              // Post two concurrent statements before the worker replies to the first deferred BEGIN.
+              const [firstExit, secondExit] = yield* Effect.all(
+                [
+                  Effect.exit(sql`INSERT INTO entries VALUES ('concurrent-1')`),
+                  Effect.exit(sql`INSERT INTO entries VALUES ('concurrent-2')`),
+                ],
+                { concurrency: "unbounded" },
+              );
+              other.exec("ROLLBACK");
+              assert.isTrue(Exit.isFailure(firstExit));
+              assert.isTrue(Exit.isFailure(secondExit));
+            }),
+          )
+          .pipe(Effect.exit);
+        assert.isTrue(Exit.isFailure(txExit));
+        assert.deepEqual(yield* sql`SELECT name FROM entries`, []);
+        // Writer worker must accept fresh transactions cleanly after the poisoned rollback/commit.
+        yield* sql.withTransaction(sql`INSERT INTO entries VALUES ('after-concurrent-recovery')`);
+        assert.deepEqual(yield* sql`SELECT name FROM entries`, [
+          { name: "after-concurrent-recovery" },
+        ]);
+      }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("keeps a reserved overflow reader alive past its idle timeout", () =>
+  Effect.gen(function* () {
+    const { filename } = yield* makeTempDatabase;
+    yield* Effect.acquireRelease(
+      Effect.sync(() => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })),
+      () => Effect.sync(() => vi.useRealTimers()),
+    );
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const reader0 = yield* SqliteClient.readOnly(sql.reserve);
+          const reader1 = yield* SqliteClient.readOnly(sql.reserve);
+          assert.deepEqual(yield* reader0.execute("SELECT 1 AS n", [], undefined), [{ n: 1 }]);
+          assert.deepEqual(yield* reader1.execute("SELECT 2 AS n", [], undefined), [{ n: 2 }]);
+          // Advance past READER_IDLE_CLOSE_MS (60 s) while reader1 stays reserved.
+          vi.advanceTimersByTime(65_000);
+          assert.deepEqual(yield* reader1.execute("SELECT 3 AS n", [], undefined), [{ n: 3 }]);
+        }),
+      );
+    }).pipe(
+      Effect.provide(SqliteClient.layer({ filename, writerWorker: true, readerWorker: true })),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

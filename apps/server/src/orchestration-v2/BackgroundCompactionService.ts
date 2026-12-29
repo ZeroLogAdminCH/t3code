@@ -39,6 +39,7 @@ type Owner = Pick<
 type Skipped = { readonly attempt: RunAttemptId } & (
   | { readonly reason: "failed" }
   | { readonly reason: "pinned-head" }
+  | { readonly reason: "subagent" }
   | { readonly reason: "no-cut"; readonly inputTokens: number }
 );
 type Copy = PreparedBackgroundCompaction & { readonly owner: Owner };
@@ -240,11 +241,20 @@ export const make = Effect.gen(function* () {
         run.providerThreadId !== input.providerThreadId
       )
         return;
-      const { providerThreads } = yield* projections.getThreadRecords(
+      const { thread, providerThreads } = yield* projections.getThreadRecords(
         input.threadId,
         ["providerThreads"],
         { providerThreadIds: [input.providerThreadId] },
       );
+      // Delegated children / subagents settle quickly; skip preparing compaction copies that pin
+      // their provider sessions in memory after completion.
+      if (thread?.lineage?.relationshipToParent === "subagent" || thread?.delegatedFrom != null) {
+        input.skipped.set(input.providerThreadId, {
+          attempt: input.runAttemptId,
+          reason: "subagent",
+        });
+        return;
+      }
       const providerThread = providerThreads.find(
         (candidate) => candidate.id === input.providerThreadId,
       );
@@ -491,6 +501,7 @@ export const make = Effect.gen(function* () {
         last?.attempt === event.payload.runAttemptId &&
         (last.reason === "failed" ||
           last.reason === "pinned-head" ||
+          last.reason === "subagent" ||
           last.inputTokens === inputTokens)
       )
         return;

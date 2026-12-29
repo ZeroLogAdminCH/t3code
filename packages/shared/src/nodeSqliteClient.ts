@@ -242,13 +242,16 @@ const settingPragma = new RegExp(
 );
 
 // One thread history page can read more than SQLite's default 2 MiB cache holds.
-// Every pooled reader can fill its own cache, and 64 MiB measured no faster than this.
-const READER_CACHE_KIB = 16 * 1024;
+// Every pooled reader can fill its own cache; 8 MiB × 2 readers bounds steady-state memory.
+const READER_CACHE_KIB = 8 * 1024;
+const READER_IDLE_CLOSE_MS = 60_000;
+const SIGNAL_POOL_SLOTS = 256;
 
 // Inline worker source also runs in bundles and single-executable builds without module files.
 const workerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
 const { DatabaseSync } = require("node:sqlite");
+const signalView = workerData.signalBuffer ? new Int32Array(workerData.signalBuffer) : undefined;
 const describe = (error) => ({
   message: String(error && error.message ? error.message : error),
   code: error && error.code,
@@ -287,6 +290,7 @@ const reportSetting = (entry, sql) => {
   parentPort.postMessage({ type: "setting", name: entry.setting, sql: applied });
 };
 const statements = new Map();
+let txPoisonedError = null;
 const prepare = (sql, cached) => {
   if (!cached) return { statement: db.prepare(sql) };
   const entry = statements.get(sql) ?? { statement: db.prepare(sql) };
@@ -304,20 +308,43 @@ parentPort.on("message", (request) => {
     parentPort.close();
     return;
   }
-  const { id, values, raw, safeIntegers, received, savepoints, batch } = request;
+  const { id, values, raw, safeIntegers, received, signalSlot, savepoints, batch } = request;
+  const useSignalPool = signalSlot !== undefined && signalView !== undefined;
+  const signal = useSignalPool ? signalView : received;
+  const signalOffset = useSignalPool ? signalSlot * 2 : 0;
   let sql = request.sql;
   let operation = "open";
   let iterator;
   let atomic = false;
+  let beginFailed = false;
+  if (txPoisonedError !== null) {
+    if (!request.batch && /^\\s*ROLLBACK\\s*$/i.test(sql)) {
+      txPoisonedError = null;
+      parentPort.postMessage({ id, rows: [] });
+      return;
+    }
+    if (!request.batch && /^\\s*COMMIT\\s*$/i.test(sql)) {
+      const err = txPoisonedError;
+      txPoisonedError = null;
+      parentPort.postMessage({ id, error: err });
+      return;
+    }
+    parentPort.postMessage({ id, error: txPoisonedError });
+    return;
+  }
   try {
     if (db === undefined) throw new Error("database connection is unavailable");
     operation = "execute";
     if (request.atomic) {
       db.exec("BEGIN IMMEDIATE");
       atomic = true;
+    } else if (request.begin) {
+      beginFailed = true;
+      db.exec(request.begin);
+      beginFailed = false;
     }
     for (const savepoint of savepoints) db.exec(savepoint);
-    const canceled = () => workerData.readOnly && Atomics.load(received, 1);
+    const canceled = () => workerData.readOnly && Atomics.load(signal, signalOffset + 1);
     let rows = [];
     let bytes = 0;
     let pendingBatch = false;
@@ -354,9 +381,9 @@ parentPort.on("message", (request) => {
         }
         if (rows.length > 0 && (rows.length >= 16384 || bytes + rowBytes > 8 * 1024 * 1024)) {
           // Build the next batch during receipt, but allow only one unacknowledged message.
-          if (pendingBatch) Atomics.wait(received, 0, 0);
+          if (pendingBatch) Atomics.wait(signal, signalOffset, 0);
           if (canceled()) break;
-          Atomics.store(received, 0, 0);
+          Atomics.store(signal, signalOffset, 0);
           parentPort.postMessage({ id, rows, more: true });
           rows = [];
           bytes = 0;
@@ -369,7 +396,7 @@ parentPort.on("message", (request) => {
       reportSetting(entry, sql);
       counts?.push(count);
     }
-    if (pendingBatch) Atomics.wait(received, 0, 0);
+    if (pendingBatch) Atomics.wait(signal, signalOffset, 0);
     if (atomic) {
       db.exec("COMMIT");
       atomic = false;
@@ -396,7 +423,11 @@ parentPort.on("message", (request) => {
     }
     // A failed iterator can report its previous SQLite error when the statement is reused.
     statements.delete(sql);
-    parentPort.postMessage({ id, error: { operation, ...describe(error) } });
+    const errorPayload = { operation, ...(beginFailed ? { beginFailed: true } : {}), ...describe(error) };
+    if (beginFailed) {
+      txPoisonedError = errorPayload;
+    }
+    parentPort.postMessage({ id, error: errorPayload });
   }
 });
 `;
@@ -472,7 +503,10 @@ type WorkerReply =
     }
   | {
       readonly id: number;
-      readonly error: WorkerFailure & { readonly operation: "open" | "prepare" | "execute" };
+      readonly error: WorkerFailure & {
+        readonly operation: "open" | "prepare" | "execute";
+        readonly beginFailed?: boolean;
+      };
     };
 
 const workerFailureMessages = {
@@ -613,6 +647,8 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   readonly readOnly: boolean;
   readonly whileWaiting: WhileWaiting;
   readonly onReply?: () => void;
+  readonly idleCloseMs?: number;
+  readonly isReserved?: () => boolean;
 }) {
   const label = options.role === "reader" ? "Database reader" : "Database writer";
   const readOnly = options.readOnly;
@@ -621,14 +657,52 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         readonly worker: NodeWorkerThreads.Worker;
         readonly connection: SqlConnection.Connection;
         readonly started: Promise<WorkerStartup>;
+        readonly isIdle: () => boolean;
       }
     | undefined;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearIdleClose = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+  };
+  const scheduleIdleClose = () => {
+    const idleCloseMs = options.idleCloseMs;
+    const active = current;
+    if (
+      idleCloseMs === undefined ||
+      idleCloseMs <= 0 ||
+      active === undefined ||
+      (options.isReserved?.() ?? false) ||
+      !active.isIdle()
+    ) {
+      return;
+    }
+    clearIdleClose();
+    // oxlint-disable-next-line effecttsgo/global-timers -- Unref'd worker reaper outside any Effect fiber.
+    idleTimer = setTimeout(() => {
+      idleTimer = undefined;
+      if (current === active && !(options.isReserved?.() ?? false) && active.isIdle()) {
+        retire(active.worker);
+      }
+    }, idleCloseMs);
+    idleTimer.unref?.();
+  };
   let nextRequestId = 0;
   // Pragmas callers set on the writer, such as foreign_keys; a replacement starts with them.
   const settings = new Map<string, string>();
   let writerClosed = false;
 
   const start = () => {
+    const signalBuffer = new SharedArrayBuffer(
+      SIGNAL_POOL_SLOTS * 2 * Int32Array.BYTES_PER_ELEMENT,
+    );
+    const signalView = new Int32Array(signalBuffer);
+    const freeSignalSlots = Array.from(
+      { length: SIGNAL_POOL_SLOTS },
+      (_, index) => SIGNAL_POOL_SLOTS - 1 - index,
+    );
     const worker = new NodeWorkerThreads.Worker(workerSource, {
       eval: true,
       workerData: {
@@ -638,10 +712,14 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         allowExtension: false,
         prepareCacheSize: 200,
         settings: [...settings.values()],
+        signalBuffer,
       },
     });
-    // Materialize nested savepoints with the next statement; empty jobs need no worker round trip.
+    // Materialize deferred BEGIN, nested savepoints, and deferred releases with the next statement; empty transactions need no worker round trip.
+    let pendingBegin: string | undefined;
     const pendingSavepoints: string[] = [];
+    let inTransaction = false;
+    let poisonedTransactionError: SqlError.SqlError | undefined;
     let announce: (startup: WorkerStartup) => void = () => {};
     const started = new Promise<WorkerStartup>((resolve) => {
       announce = resolve;
@@ -651,16 +729,33 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       number,
       {
         readonly endsTransaction: boolean;
-        readonly received: Int32Array;
+        readonly signal: Int32Array;
+        readonly signalOffset: number;
+        readonly signalSlot: number | undefined;
+        finished: boolean;
         readonly rows: Array<unknown>;
         readonly resume: (reply: WorkerReply) => void;
       }
     >();
+    const releaseSignalSlot = (request: {
+      finished: boolean;
+      readonly signalSlot: number | undefined;
+    }) => {
+      request.finished = true;
+      if (request.signalSlot !== undefined) {
+        freeSignalSlots.push(request.signalSlot);
+      }
+    };
     const stop = (message: string) => {
       stoppedMessage = message;
+      inTransaction = false;
+      poisonedTransactionError = undefined;
+      pendingBegin = undefined;
+      pendingSavepoints.length = 0;
       announce({ type: "unavailable", message });
       if (current?.worker === worker) current = undefined;
       for (const [id, request] of pending) {
+        releaseSignalSlot(request);
         request.resume(
           request.endsTransaction
             ? { id, rows: [] }
@@ -687,13 +782,20 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       if (request === undefined) return;
       if ("rows" in reply && reply.more) {
         for (const row of reply.rows) request.rows.push(row);
-        Atomics.store(request.received, 0, 1);
-        Atomics.notify(request.received, 0);
+        Atomics.store(request.signal, request.signalOffset, 1);
+        Atomics.notify(request.signal, request.signalOffset);
         return;
       }
       pending.delete(reply.id);
-      if (pending.size === 0) worker.unref();
+      releaseSignalSlot(request);
+      if (pending.size === 0) {
+        worker.unref();
+        scheduleIdleClose();
+      }
       options.onReply?.();
+      if ("error" in reply && reply.error.beginFailed === true && inTransaction) {
+        poisonedTransactionError = failedWith(reply.error, reply.error.operation);
+      }
       if ("rows" in reply && request.rows.length > 0) {
         for (const row of reply.rows) request.rows.push(row);
         request.resume({ ...reply, rows: request.rows });
@@ -715,16 +817,36 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             ? Effect.succeed([])
             : Effect.fail(failedWith({ message: stoppedMessage }, "execute"));
         }
+        // If deferred BEGIN failed (e.g. SQLITE_BUSY), reject every subsequent statement inside
+        // this transaction so caught errors cannot silently execute writes in autocommit mode.
+        // COMMIT and ROLLBACK must still reach the worker to clear its txPoisonedError state.
+        const isTxEnd = "sql" in input && /^\s*(?:COMMIT|ROLLBACK)\s*$/i.test(input.sql);
+        if (poisonedTransactionError !== undefined && !isTxEnd) {
+          return Effect.fail(poisonedTransactionError);
+        }
         const safeIntegers = Boolean(Context.get(fiber.context, Client.SafeIntegers));
         const reply = Effect.callback<ReadonlyArray<any>, SqlError.SqlError>((resume) => {
           const id = nextRequestId++;
-          // A late batch acknowledgment in slot 0 must not clear the cancellation flag in slot 1.
-          const received = new Int32Array(new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT));
-          pending.set(id, {
+          // Reuse a pre-allocated slot from the worker's SharedArrayBuffer to avoid per-query SAB allocation.
+          // A late batch acknowledgment in slot + 0 must not clear the cancellation flag in slot + 1.
+          const signalSlot = freeSignalSlots.pop();
+          const signal =
+            signalSlot !== undefined
+              ? signalView
+              : new Int32Array(new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT));
+          const signalOffset = signalSlot !== undefined ? signalSlot * 2 : 0;
+          if (signalSlot !== undefined) {
+            Atomics.store(signal, signalOffset, 0);
+            Atomics.store(signal, signalOffset + 1, 0);
+          }
+          const entry = {
             endsTransaction,
-            received,
-            rows: [],
-            resume: (reply) => {
+            signal,
+            signalOffset,
+            signalSlot,
+            finished: false,
+            rows: [] as Array<unknown>,
+            resume: (reply: WorkerReply) => {
               if ("error" in reply)
                 return resume(Effect.fail(failedWith(reply.error, reply.error.operation)));
               if (!reply.counts) return resume(Effect.succeed(reply.rows));
@@ -739,30 +861,37 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
                 ),
               );
             },
-          });
-          if (pending.size === 1) worker.ref();
+          };
+          pending.set(id, entry);
+          if (pending.size === 1) {
+            clearIdleClose();
+            worker.ref();
+          }
           const cached = "sql" in input && input.cached && !hasLargeBinding(input.params);
           const message = {
             id,
             safeIntegers,
             ...input,
             cached,
-            received,
-            savepoints: [...pendingSavepoints],
+            ...(signalSlot !== undefined ? { signalSlot } : { received: signal }),
+            ...(pendingBegin !== undefined ? { begin: pendingBegin } : {}),
+            savepoints: pendingSavepoints.length === 0 ? [] : [...pendingSavepoints],
           };
           try {
             // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node workers do not accept a target origin.
             worker.postMessage(message);
           } catch (error) {
             pending.delete(id);
+            releaseSignalSlot(entry);
             if (pending.size === 0) worker.unref();
             throw error;
           }
-          // An unsent savepoint must stay queued, or its rollback would target an older sibling's.
+          // An unsent BEGIN or savepoint must stay queued if postMessage threw.
+          pendingBegin = undefined;
           pendingSavepoints.length = 0;
           if (options.role === "writer") return;
           return Effect.sync(() => {
-            Atomics.store(received, 1, 1);
+            if (!entry.finished) Atomics.store(signal, signalOffset + 1, 1);
           });
         });
         // A posted write runs to the end, as it did on the event loop; the caller and its lock
@@ -819,9 +948,31 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         // Read snapshots need deferred BEGIN; readonly connections reject IMMEDIATE and EXCLUSIVE.
         const statement = readOnly && /^\s*BEGIN\b/i.test(sql) ? "BEGIN" : sql;
         const effect = Effect.suspend(() => {
+          if (
+            /^\s*BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?\s*$/i.test(statement) &&
+            !inTransaction
+          ) {
+            pendingBegin = statement;
+            inTransaction = true;
+            return Effect.succeed([]);
+          }
           if (!readOnly && /^SAVEPOINT effect_sql_\d+$/.test(statement)) {
             pendingSavepoints.push(statement);
             return Effect.succeed([]);
+          }
+          if (!readOnly) {
+            const release = /^RELEASE SAVEPOINT (effect_sql_\d+)$/.exec(statement);
+            if (release !== null) {
+              const pendingIndex = pendingSavepoints.lastIndexOf(`SAVEPOINT ${release[1]}`);
+              if (pendingIndex !== -1) {
+                pendingSavepoints.splice(pendingIndex, 1);
+                return Effect.succeed([]);
+              }
+              if (inTransaction) {
+                pendingSavepoints.push(statement);
+                return Effect.succeed([]);
+              }
+            }
           }
           const rollback = /^ROLLBACK TO SAVEPOINT (effect_sql_\d+)$/.exec(statement);
           if (rollback !== null) {
@@ -831,7 +982,18 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
               return Effect.succeed([]);
             }
           }
-          if (statement === "COMMIT" || statement === "ROLLBACK") pendingSavepoints.length = 0;
+          if (statement === "COMMIT" || statement === "ROLLBACK") {
+            const hadPendingBegin = pendingBegin !== undefined;
+            poisonedTransactionError = undefined;
+            pendingBegin = undefined;
+            pendingSavepoints.length = 0;
+            inTransaction = false;
+            if (hadPendingBegin) {
+              return Effect.succeed([]);
+            }
+          } else if (!readOnly && /^\s*BEGIN\b/i.test(statement)) {
+            inTransaction = true;
+          }
           return quietRollback(
             statement,
             request({
@@ -841,6 +1003,12 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
               values: false,
               raw: false,
             }),
+          ).pipe(
+            Effect.tapError(() =>
+              Effect.sync(() => {
+                if (!readOnly && /^\s*BEGIN\b/i.test(statement)) inTransaction = false;
+              }),
+            ),
           );
         });
         return rowTransform ? Effect.map(effect, rowTransform) : effect;
@@ -849,12 +1017,18 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         return Stream.die(new UnsupportedNodeSqliteOperationError());
       },
     });
-    current = { worker, connection, started };
+    current = {
+      worker,
+      connection,
+      started,
+      isIdle: () => pending.size === 0 && !inTransaction,
+    };
     return current;
   };
 
   yield* Effect.addFinalizer(() =>
     Effect.promise(async () => {
+      clearIdleClose();
       writerClosed = options.role === "writer";
       const open = current;
       if (open === undefined) return;
@@ -871,11 +1045,12 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   );
 
   const retire = (worker: NodeWorkerThreads.Worker) => {
+    clearIdleClose();
     if (current?.worker === worker) current = undefined;
     void worker.terminate();
   };
 
-  return Effect.suspend((): Effect.Effect<SqlConnection.Connection, SqlError.SqlError> => {
+  const acquire = Effect.suspend((): Effect.Effect<SqlConnection.Connection, SqlError.SqlError> => {
     if (current === undefined && writerClosed) {
       return Effect.fail(failedWith({ message: `${label} is closed` }, "execute"));
     }
@@ -916,6 +1091,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       },
     );
   });
+  return { acquire, cancelIdle: clearIdleClose, scheduleIdle: scheduleIdleClose };
 });
 
 const startFailure = (error: SqlError.SqlError) => {
@@ -932,12 +1108,16 @@ const makeReader = Effect.fnUntraced(function* (
   filename: string,
   pool: { unavailable: boolean },
   whileWaiting: WhileWaiting,
+  idleCloseMs?: number,
+  isReserved?: () => boolean,
 ) {
-  const acquire = yield* makeWorkerConnection({
+  const { acquire, cancelIdle, scheduleIdle } = yield* makeWorkerConnection({
     filename,
     role: "reader",
     readOnly: true,
     whileWaiting,
+    ...(idleCloseMs === undefined ? {} : { idleCloseMs }),
+    ...(isReserved === undefined ? {} : { isReserved }),
   });
   const scope = yield* Effect.scope;
   const context = yield* Effect.context<never>();
@@ -965,28 +1145,32 @@ const makeReader = Effect.fnUntraced(function* (
       }),
     );
 
-  return Effect.suspend((): Effect.Effect<SqlConnection.Connection | undefined> =>
-    pool.unavailable
-      ? Effect.undefined
-      : acquire.pipe(
-          Effect.map((connection) => (pool.unavailable ? undefined : connection)),
-          Effect.catch((error) => {
-            if (pool.unavailable) return Effect.undefined;
-            pool.unavailable = true;
-            const { reason, permanent } = startFailure(error);
-            // Pool state belongs to the client: never log or retry with the failed read's services.
-            return Effect.logWarning("SQLite reader worker unavailable; reads use the writer", {
-              reason,
-            }).pipe(
-              Effect.andThen(
-                permanent ? Effect.void : Effect.forkIn(recover(READER_RETRY_DELAY), scope),
-              ),
-              Effect.updateContext((_: Context.Context<never>) => context),
-              Effect.as(undefined),
-            );
-          }),
-        ),
-  );
+  return {
+    acquire: Effect.suspend((): Effect.Effect<SqlConnection.Connection | undefined> =>
+      pool.unavailable
+        ? Effect.undefined
+        : acquire.pipe(
+            Effect.map((connection) => (pool.unavailable ? undefined : connection)),
+            Effect.catch((error) => {
+              if (pool.unavailable) return Effect.undefined;
+              pool.unavailable = true;
+              const { reason, permanent } = startFailure(error);
+              // Pool state belongs to the client: never log or retry with the failed read's services.
+              return Effect.logWarning("SQLite reader worker unavailable; reads use the writer", {
+                reason,
+              }).pipe(
+                Effect.andThen(
+                  permanent ? Effect.void : Effect.forkIn(recover(READER_RETRY_DELAY), scope),
+                ),
+                Effect.updateContext((_: Context.Context<never>) => context),
+                Effect.as(undefined),
+              );
+            }),
+          ),
+    ),
+    cancelIdle,
+    scheduleIdle,
+  };
 });
 
 // A checkpoint copies WAL pages into the database and syncs it. On the writer's thread every
@@ -1279,13 +1463,13 @@ const make = Effect.fn("makeWithDatabase")(function* (
       : (effect) => effect;
   let checkpointAfterWrite: (() => void) | undefined;
   const writerConnection: Effect.Effect<SqlConnection.Connection, SqlError.SqlError> = writerWorker
-    ? yield* makeWorkerConnection({
+    ? (yield* makeWorkerConnection({
         filename: options.filename,
         role: "writer",
         readOnly: options.readonly ?? false,
         whileWaiting,
         onReply: () => checkpointAfterWrite?.(),
-      })
+      })).acquire
     : Effect.succeed(yield* makeConnection);
   // Opening now fails the layer for a file that is not a database, not its first query.
   const opened = yield* writerConnection;
@@ -1303,15 +1487,27 @@ const make = Effect.fn("makeWithDatabase")(function* (
   const readerPool = { unavailable: false };
   const readers =
     options.readerWorker && isFileDatabase
-      ? yield* Effect.forEach(Array.from({ length: READER_POOL_SIZE }), () =>
-          Effect.map(
-            Effect.all([makeReader(options.filename, readerPool, whileWaiting), Semaphore.make(1)]),
-            ([acquire, lock]) => ({
-              acquire,
-              lock,
+      ? yield* Effect.forEach(Array.from({ length: READER_POOL_SIZE }), (_, index) =>
+          Effect.gen(function* () {
+            const slot = {
+              acquire: Effect.undefined as Effect.Effect<SqlConnection.Connection | undefined>,
+              cancelIdle: () => {},
+              scheduleIdle: () => {},
+              lock: yield* Semaphore.make(1),
               claimed: false,
-            }),
-          ),
+            };
+            const worker = yield* makeReader(
+              options.filename,
+              readerPool,
+              whileWaiting,
+              index > 0 ? READER_IDLE_CLOSE_MS : undefined,
+              () => slot.claimed,
+            );
+            slot.acquire = worker.acquire;
+            slot.cancelIdle = worker.cancelIdle;
+            slot.scheduleIdle = worker.scheduleIdle;
+            return slot;
+          }),
         )
       : [];
   // One permit per slot, so a queued read waits for any reader, not one it picked while all were busy.
@@ -1344,9 +1540,11 @@ const make = Effect.fn("makeWithDatabase")(function* (
           // Holding a permit leaves a slot idle; the lowest wins, so idle slots never start a worker.
           const reader = readers.find((slot) => !slot.claimed)!;
           reader.claimed = true;
+          reader.cancelIdle();
           const release = Effect.andThen(
             Effect.sync(() => {
               reader.claimed = false;
+              reader.scheduleIdle();
             }),
             readerAdmission.release(1),
           );

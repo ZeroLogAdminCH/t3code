@@ -83,6 +83,7 @@ export class OrchestrationEventStore extends Context.Service<
     readonly appendAgentEvents: (input: {
       readonly commandId?: CommandId;
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
+      readonly decoded?: boolean;
     }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, OrchestrationEventStoreError>;
 
     /** Unknown event types fail unless skipUnknownEventTypes logs and drops them; only client replay may opt in. */
@@ -234,7 +235,6 @@ const decodeV2StoredEventHeader = Schema.decodeUnknownEffect(
   OrchestrationV2StoredEvent.mapFields(({ event: _event, ...fields }) => fields),
 );
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
-const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 // Trimming is idempotent, a UTC DateTime's toJSON writes the codec's ISO string, and a tool input's
 // default only applies on decode, so these encodings leave a freshly decoded value's JSON unchanged.
@@ -650,7 +650,8 @@ const makeEventStore = Effect.gen(function* () {
       ? { occurredAt: DateTime.formatIso(event.occurredAt), payload: event.payload }
       : yield* encodeV2EventJson(event);
     const hint = promptKey === undefined ? undefined : promptHints.get(promptKey);
-    const payloadJson = yield* encodeJson(encoded.payload);
+    // oxlint-disable-next-line effecttsgo/global-json-in-effect -- Already validated JSON-safe payload.
+    const payloadJson = JSON.stringify(encoded.payload);
     // Deduplicate repeated progress prompts via anchor rows; pruning keeps anchors that retained rows reference.
     const storedPayload =
       hint !== undefined && subagent !== undefined
@@ -664,6 +665,8 @@ const makeEventStore = Effect.gen(function* () {
                 ) THEN json_set(${payloadJson}, '$.prompt', '', '$.promptSequence', CAST(${hint} AS INTEGER))
                 ELSE ${payloadJson} END`
         : sql`${payloadJson}`;
+    // oxlint-disable-next-line effecttsgo/global-json-in-effect -- Plain string-record metadata.
+    const metadataJson = JSON.stringify(metadataForV2Event(event));
     const compareNode =
       skipUnchangedNode && event.type === "node.updated" ? event.payload.id : undefined;
     const statement = sql<{
@@ -705,7 +708,7 @@ const makeEventStore = Effect.gen(function* () {
         ${commandId ?? null},
         ${event.rawEventId === undefined ? "server" : "provider"},
         ${compareNode !== undefined ? sql`incoming.payload` : ordinal ? sql`json_set(${storedPayload}, '$.ordinal', ${ordinal})` : storedPayload},
-        ${yield* encodeJson(metadataForV2Event(event))},
+        ${metadataJson},
         2
       ${
         compareNode === undefined
@@ -735,7 +738,15 @@ const makeEventStore = Effect.gen(function* () {
           const group = [];
           const prompts = input.events.length > 1 ? new Set<string>() : undefined;
           while (index < input.events.length && group.length < 64) {
-            const insert = yield* prepareInsert(input.events[index]!, input.commandId, prompts);
+            const event = input.events[index]!;
+            const insert = yield* prepareInsert(
+              event,
+              input.commandId,
+              prompts,
+              undefined,
+              false,
+              input.decoded === true && encodesAsDecoded(event),
+            );
             if (insert === undefined) break;
             group.push(insert);
             index++;
@@ -757,11 +768,24 @@ const makeEventStore = Effect.gen(function* () {
                 if (oldest !== undefined) promptHints.delete(oldest);
               }
             }
-            const { sequence, commandId } = yield* decodeV2StoredEventHeader({
-              sequence: row?.sequence,
-              commandId: input.commandId ?? null,
-            });
-            stored.push({ sequence, commandId, event });
+            const rawSequence = row?.sequence;
+            if (
+              typeof rawSequence === "number" &&
+              Number.isSafeInteger(rawSequence) &&
+              rawSequence > 0
+            ) {
+              stored.push({
+                sequence: rawSequence,
+                commandId: input.commandId ?? null,
+                event,
+              });
+            } else {
+              const { sequence, commandId } = yield* decodeV2StoredEventHeader({
+                sequence: rawSequence,
+                commandId: input.commandId ?? null,
+              });
+              stored.push({ sequence, commandId, event });
+            }
           }
         }
         return stored;

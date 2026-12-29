@@ -168,6 +168,8 @@ export function renderBootServiceUnit(plan: BootServicePlan): string {
       ? []
       : [`Environment=T3CODE_INSTALL_BIN_DIR=${quoteSystemdValue(plan.installBinDir)}`]),
     `Environment=${SERVICE_UNIT_ENV}=${BOOT_SERVICE_UNIT_FILE}`,
+    "Environment=MALLOC_ARENA_MAX=2",
+    "Environment=RAYON_NUM_THREADS=2",
     `ExecStart=${plan.program.map(quoteSystemdValue).join(" ")}`,
     // Let the launcher mark an explicit stop before it signals the server.
     // systemd still SIGKILLs the whole cgroup if graceful shutdown times out.

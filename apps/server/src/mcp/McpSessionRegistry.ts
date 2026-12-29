@@ -6,7 +6,7 @@ import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as SynchronizedRef from "effect/SynchronizedRef";
+import * as Semaphore from "effect/Semaphore";
 import * as HttpServer from "effect/http/HttpServer";
 import * as NetAddress from "effect/net/NetAddress";
 
@@ -52,13 +52,9 @@ interface AliveMark {
 interface CredentialRecord {
   readonly tokenHash: string;
   readonly scope: McpInvocationContext.McpThreadInvocationScope;
-  readonly lastAlive: AliveMark;
+  lastAlive: AliveMark;
   /** Set when a request finds the token idle; only `touch` clears it, whatever the clocks do. */
-  readonly expired: boolean;
-}
-
-interface RegistryState {
-  readonly records: ReadonlyMap<string, CredentialRecord>;
+  expired: boolean;
 }
 
 export interface McpSessionRegistryOptions {
@@ -102,7 +98,40 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const environmentId = yield* environment.getEnvironmentId;
   const httpServer = yield* HttpServer.HttpServer;
-  const state = yield* SynchronizedRef.make<RegistryState>({ records: new Map() });
+  const records = new Map<string, CredentialRecord>();
+  const tokensByThread = new Map<ThreadId, Set<string>>();
+  const tokensByProviderSession = new Map<string, Set<string>>();
+  const registryLock = yield* Semaphore.make(1);
+  const indexAdd = (record: CredentialRecord) => {
+    const threadId = record.scope.thread.threadId;
+    let byThread = tokensByThread.get(threadId);
+    if (byThread === undefined) {
+      byThread = new Set();
+      tokensByThread.set(threadId, byThread);
+    }
+    byThread.add(record.tokenHash);
+    const providerSessionId = record.scope.thread.providerSessionId;
+    let bySession = tokensByProviderSession.get(providerSessionId);
+    if (bySession === undefined) {
+      bySession = new Set();
+      tokensByProviderSession.set(providerSessionId, bySession);
+    }
+    bySession.add(record.tokenHash);
+  };
+  const indexRemove = (record: CredentialRecord) => {
+    const threadId = record.scope.thread.threadId;
+    const byThread = tokensByThread.get(threadId);
+    if (byThread !== undefined) {
+      byThread.delete(record.tokenHash);
+      if (byThread.size === 0) tokensByThread.delete(threadId);
+    }
+    const providerSessionId = record.scope.thread.providerSessionId;
+    const bySession = tokensByProviderSession.get(providerSessionId);
+    if (bySession !== undefined) {
+      bySession.delete(record.tokenHash);
+      if (bySession.size === 0) tokensByProviderSession.delete(providerSessionId);
+    }
+  };
   const { now } = options;
   const currentAliveMark: Effect.Effect<AliveMark> = now
     ? Effect.sync(() => {
@@ -151,11 +180,18 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
         ]),
         issuedAt: issuedAlive.wallMs,
       };
-      yield* SynchronizedRef.update(state, ({ records }) => {
-        const next = new Map(records);
-        next.set(tokenHash, { tokenHash, scope, lastAlive: issuedAlive, expired: false });
-        return { records: next };
-      });
+      yield* registryLock.withPermit(
+        Effect.sync(() => {
+          const record: CredentialRecord = {
+            tokenHash,
+            scope,
+            lastAlive: issuedAlive,
+            expired: false,
+          };
+          records.set(tokenHash, record);
+          indexAdd(record);
+        }),
+      );
       return {
         config: {
           environmentId,
@@ -176,48 +212,51 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   })(function* (rawToken) {
     if (rawToken.length === 0) return undefined;
     const tokenHash = yield* hashToken(rawToken);
-    return yield* SynchronizedRef.modifyEffect(state, ({ records }) =>
+    return yield* registryLock.withPermit(
       Effect.gen(function* () {
         const record = records.get(tokenHash);
-        if (!record || record.expired) return [undefined, { records }] as const;
+        if (!record || record.expired) return undefined;
         const alive = yield* currentAliveMark;
         if (idleMs(record.lastAlive, alive) > livenessWindowMs) {
-          const next = new Map(records);
-          next.set(tokenHash, { ...record, expired: true });
-          return [undefined, { records: next }] as const;
+          record.expired = true;
+          return undefined;
         }
-        const next = new Map(records);
-        next.set(tokenHash, { ...record, lastAlive: latestAliveMark(record.lastAlive, alive) });
-        return [record.scope, { records: next }] as const;
+        record.lastAlive = latestAliveMark(record.lastAlive, alive);
+        return record.scope;
       }),
     );
   });
 
-  const touch: McpSessionRegistryShape["touch"] = Effect.fn("McpSessionRegistry.touch")(
-    function* (threadId) {
-      yield* SynchronizedRef.updateEffect(state, ({ records }) =>
-        Effect.gen(function* () {
-          const alive = yield* currentAliveMark;
-          const next = new Map(records);
-          for (const [tokenHash, record] of records) {
-            if (record.scope.thread.threadId === threadId) {
-              next.set(tokenHash, {
-                ...record,
-                lastAlive: latestAliveMark(record.lastAlive, alive),
-                expired: false,
-              });
-            }
+  const touch: McpSessionRegistryShape["touch"] = Effect.fn("McpSessionRegistry.touch", {
+    attributes: routineSpan,
+  })(function* (threadId) {
+    yield* registryLock.withPermit(
+      Effect.gen(function* () {
+        const hashes = tokensByThread.get(threadId);
+        if (hashes === undefined || hashes.size === 0) return;
+        const alive = yield* currentAliveMark;
+        for (const tokenHash of hashes) {
+          const record = records.get(tokenHash);
+          if (record !== undefined) {
+            record.lastAlive = latestAliveMark(record.lastAlive, alive);
+            record.expired = false;
           }
-          return { records: next };
-        }),
-      );
-    },
-  );
+        }
+      }),
+    );
+  });
 
-  const revokeWhere = (predicate: (record: CredentialRecord) => boolean) =>
-    SynchronizedRef.update(state, ({ records }) => ({
-      records: new Map(Array.from(records).filter(([, record]) => !predicate(record))),
-    }));
+  const revokeTokens = (hashes: ReadonlySet<string> | undefined) =>
+    Effect.sync(() => {
+      if (hashes === undefined || hashes.size === 0) return;
+      for (const tokenHash of Array.from(hashes)) {
+        const record = records.get(tokenHash);
+        if (record !== undefined) {
+          records.delete(tokenHash);
+          indexRemove(record);
+        }
+      }
+    });
 
   return McpSessionRegistry.of({
     issue,
@@ -225,13 +264,23 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
     touch,
     revokeProviderSession: Effect.fn("McpSessionRegistry.revokeProviderSession")(
       function* (providerSessionId) {
-        yield* revokeWhere((record) => record.scope.thread.providerSessionId === providerSessionId);
+        yield* registryLock.withPermit(
+          Effect.suspend(() => revokeTokens(tokensByProviderSession.get(providerSessionId))),
+        );
       },
     ),
     revokeThread: Effect.fn("McpSessionRegistry.revokeThread")(function* (threadId) {
-      yield* revokeWhere((record) => record.scope.thread.threadId === threadId);
+      yield* registryLock.withPermit(
+        Effect.suspend(() => revokeTokens(tokensByThread.get(threadId))),
+      );
     }),
-    revokeAll: SynchronizedRef.set(state, { records: new Map() }),
+    revokeAll: registryLock.withPermit(
+      Effect.sync(() => {
+        records.clear();
+        tokensByThread.clear();
+        tokensByProviderSession.clear();
+      }),
+    ),
   });
 });
 

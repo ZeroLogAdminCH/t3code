@@ -10,6 +10,7 @@ import {
 } from "@t3tools/contracts/project";
 import * as Context from "effect/Context";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { routineSpan } from "@t3tools/shared/observability";
 import { isWindowsAbsolutePath, normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -331,17 +332,21 @@ export const make = Effect.gen(function* () {
     get,
     list,
     findActiveByWorkspaceRoot,
-    getShell: Effect.fn("ProjectStoreV2.getShell")(function (projectId) {
-      return get(projectId).pipe(Effect.map(Option.map(toShell)));
-    }),
-    listShells: Effect.fn("ProjectStoreV2.listShells")(function (options) {
-      return list({
-        ...(options?.projectIds === undefined ? {} : { projectIds: options.projectIds }),
-        ...(options?.workspaceRoots === undefined
-          ? {}
-          : { workspaceRoots: options.workspaceRoots }),
-      }).pipe(Effect.map((rows) => rows.map(toShell)));
-    }),
+    getShell: Effect.fn("ProjectStoreV2.getShell", { attributes: routineSpan })(
+      function (projectId) {
+        return get(projectId).pipe(Effect.map(Option.map(toShell)));
+      },
+    ),
+    listShells: Effect.fn("ProjectStoreV2.listShells", { attributes: routineSpan })(
+      function (options) {
+        return list({
+          ...(options?.projectIds === undefined ? {} : { projectIds: options.projectIds }),
+          ...(options?.workspaceRoots === undefined
+            ? {}
+            : { workspaceRoots: options.workspaceRoots }),
+        }).pipe(Effect.map((rows) => rows.map(toShell)));
+      },
+    ),
   });
 });
 
