@@ -290,6 +290,7 @@ const reportSetting = (entry, sql) => {
   parentPort.postMessage({ type: "setting", name: entry.setting, sql: applied });
 };
 const statements = new Map();
+let txPoisonedError = null;
 const prepare = (sql, cached) => {
   if (!cached) return { statement: db.prepare(sql) };
   const entry = statements.get(sql) ?? { statement: db.prepare(sql) };
@@ -316,6 +317,21 @@ parentPort.on("message", (request) => {
   let iterator;
   let atomic = false;
   let beginFailed = false;
+  if (txPoisonedError !== null) {
+    if (!request.batch && /^\\s*ROLLBACK\\s*$/i.test(sql)) {
+      txPoisonedError = null;
+      parentPort.postMessage({ id, rows: [] });
+      return;
+    }
+    if (!request.batch && /^\\s*COMMIT\\s*$/i.test(sql)) {
+      const err = txPoisonedError;
+      txPoisonedError = null;
+      parentPort.postMessage({ id, error: err });
+      return;
+    }
+    parentPort.postMessage({ id, error: txPoisonedError });
+    return;
+  }
   try {
     if (db === undefined) throw new Error("database connection is unavailable");
     operation = "execute";
@@ -407,10 +423,11 @@ parentPort.on("message", (request) => {
     }
     // A failed iterator can report its previous SQLite error when the statement is reused.
     statements.delete(sql);
-    parentPort.postMessage({
-      id,
-      error: { operation, ...(beginFailed ? { beginFailed: true } : {}), ...describe(error) },
-    });
+    const errorPayload = { operation, ...(beginFailed ? { beginFailed: true } : {}), ...describe(error) };
+    if (beginFailed) {
+      txPoisonedError = errorPayload;
+    }
+    parentPort.postMessage({ id, error: errorPayload });
   }
 });
 `;

@@ -1049,6 +1049,39 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "poisons concurrent in-flight worker statements when deferred BEGIN IMMEDIATE fails",
+  () =>
+    Effect.gen(function* () {
+      const { filename, other } = yield* makeTempDatabase;
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`CREATE TABLE entries(name TEXT)`;
+        yield* sql`PRAGMA busy_timeout = 0`;
+        other.exec("BEGIN IMMEDIATE; UPDATE counters SET value = 99 WHERE id = 1");
+        const txExit = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              // Post two concurrent statements before the worker replies to the first deferred BEGIN.
+              const [firstExit, secondExit] = yield* Effect.all(
+                [
+                  Effect.exit(sql`INSERT INTO entries VALUES ('concurrent-1')`),
+                  Effect.exit(sql`INSERT INTO entries VALUES ('concurrent-2')`),
+                ],
+                { concurrency: "unbounded" },
+              );
+              other.exec("ROLLBACK");
+              assert.isTrue(Exit.isFailure(firstExit));
+              assert.isTrue(Exit.isFailure(secondExit));
+            }),
+          )
+          .pipe(Effect.exit);
+        assert.isTrue(Exit.isFailure(txExit));
+        assert.deepEqual(yield* sql`SELECT name FROM entries`, []);
+      }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("keeps a reserved overflow reader alive past its idle timeout", () =>
   Effect.gen(function* () {
     const { filename } = yield* makeTempDatabase;

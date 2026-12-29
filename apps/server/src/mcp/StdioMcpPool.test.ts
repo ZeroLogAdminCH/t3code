@@ -333,6 +333,69 @@ it.effect(
     }),
 );
 
+it.effect("drops late subscription-tagged notifications instead of leaking across leases", () =>
+  Effect.gen(function* () {
+    closeAllPooledStdioConnections();
+    let pushToPool: ((msg: Message) => void) | undefined;
+    const sent: Array<Message> = [];
+    const rawConnect = (push: (msg: Message) => void) => {
+      pushToPool = push;
+      let closed = false;
+      return {
+        get closed() {
+          return closed;
+        },
+        close() {
+          closed = true;
+        },
+        send(msg: Message) {
+          sent.push(msg);
+        },
+        initialize: async () => ({ capabilities: { tools: {} } }),
+        ask: async (msg: Message): Promise<Message> => ({
+          jsonrpc: "2.0",
+          ...(msg.id === undefined ? {} : { id: msg.id }),
+          result: {},
+        }),
+      } satisfies Connection;
+    };
+
+    const receivedA: Array<Message> = [];
+    const receivedB: Array<Message> = [];
+    const leaseA = yield* Effect.promise(() =>
+      Promise.resolve(
+        makePooledStdioConnect("pool-late-notif", rawConnect, 0)((m) => receivedA.push(m)),
+      ),
+    );
+    const leaseB = yield* Effect.promise(() =>
+      Promise.resolve(
+        makePooledStdioConnect("pool-late-notif", rawConnect, 0)((m) => receivedB.push(m)),
+      ),
+    );
+
+    leaseA.send({ jsonrpc: "2.0", id: "sub-a", method: "subscriptions/listen", params: {} });
+    const wireSubId = sent.find((m) => m.method === "subscriptions/listen")?.id;
+    assert.isDefined(wireSubId);
+    leaseA.send({
+      jsonrpc: "2.0",
+      method: "notifications/cancelled",
+      params: { requestId: "sub-a" },
+    });
+
+    pushToPool?.({
+      jsonrpc: "2.0",
+      method: "notifications/subscriptions/acknowledged",
+      params: { _meta: { "io.modelcontextprotocol/subscriptionId": wireSubId } },
+    });
+    assert.lengthOf(receivedA, 0);
+    assert.lengthOf(receivedB, 0);
+
+    leaseA.close();
+    leaseB.close();
+    closeAllPooledStdioConnections();
+  }),
+);
+
 it.effect("does not idle-rest makeStdioRoute while a persistent SSE listener is active", () =>
   Effect.gen(function* () {
     let closes = 0;

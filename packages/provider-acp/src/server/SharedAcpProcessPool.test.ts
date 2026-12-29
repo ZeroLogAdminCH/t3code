@@ -528,7 +528,7 @@ it.live(
         assert.lengthOf(acksA, 0);
         assert.lengthOf(acksB, 1);
 
-        // 4) Defective session update handler must fail prompt cleanly instead of hanging.
+        // 4) Defective or interrupted session update handler must fail prompt cleanly instead of hanging.
         const rtDefect = yield* AcpSessionRuntime.make(makeOpts("/tmp/adv-c", [])).pipe(
           Effect.provideService(Scope.Scope, scopeDefect),
         );
@@ -538,6 +538,29 @@ it.live(
           rtDefect.prompt({ prompt: [{ type: "text", text: "TRIGGER_DEFECT" }] }),
         );
         assert.isTrue(Exit.isFailure(defectOutcome));
+
+        // 5) An interrupted session update handler while lease is alive must also fail prompt cleanly.
+        const scopeInterrupt = yield* Scope.make();
+        try {
+          const rtInt = yield* AcpSessionRuntime.make(makeOpts("/tmp/adv-int", [])).pipe(
+            Effect.provideService(Scope.Scope, scopeInterrupt),
+          );
+          yield* rtInt.handleSessionUpdate(() => Effect.interrupt);
+          yield* rtInt.start();
+          const intOutcome = yield* Effect.exit(
+            rtInt.prompt({ prompt: [{ type: "text", text: "TRIGGER_INTERRUPT" }] }),
+          );
+          assert.isTrue(Exit.isFailure(intOutcome));
+        } finally {
+          yield* Scope.close(scopeInterrupt, Exit.void);
+        }
+
+        // 6) Lease B failing provisional load/resume must never disturb Lease A's committed routing.
+        const failedB = yield* Effect.exit(rtB.resumeSession("fail-resume"));
+        assert.isTrue(Exit.isFailure(failedB));
+        replayed.length = 0;
+        yield* rtA.prompt({ prompt: [{ type: "text", text: "after-b-failed" }] });
+        assert.deepEqual(replayed, ["ok:after-b-failed"]);
       } finally {
         yield* Scope.close(scopeA, Exit.void);
         yield* Scope.close(scopeB, Exit.void);

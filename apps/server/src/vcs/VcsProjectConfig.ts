@@ -169,12 +169,11 @@ export const make = Effect.gen(function* () {
     const useCache = nowMs >= LIVE_CLOCK_EPOCH_MS && input.refresh !== true;
     if (useCache) {
       const cached = resolvedCache.get(input.cwd);
-      if (cached !== undefined) {
-        if (cached.configPath !== null) {
-          if ((yield* statConfigToken(cached.configPath)) === cached.configToken) {
-            return cached.kind;
-          }
-        } else if (cached.expiresAtMs > nowMs) {
+      if (cached !== undefined && cached.expiresAtMs > nowMs) {
+        if (cached.configPath === null) {
+          return cached.kind;
+        }
+        if ((yield* statConfigToken(cached.configPath)) === cached.configToken) {
           return cached.kind;
         }
       }

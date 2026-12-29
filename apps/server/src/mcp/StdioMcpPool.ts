@@ -199,6 +199,8 @@ export function makePooledStdioConnect(
                 }
               }
             }
+            // Drop late notifications for cancelled/closed subscriptions; never leak across leases.
+            return;
           }
           for (const member of activeEntry.leases) {
             if (!member.closed) member.push(notification);
