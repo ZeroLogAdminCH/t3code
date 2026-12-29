@@ -3484,17 +3484,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     },
   );
   const LIVE_STAT_STABILITY_MS = 1_500;
-  const gitConfigEnvFingerprint = (hostEnv: NodeJS.ProcessEnv) =>
-    [
-      hostEnv.GIT_CONFIG ?? "",
-      hostEnv.GIT_CONFIG_GLOBAL ?? "",
-      hostEnv.GIT_CONFIG_SYSTEM ?? "",
-      hostEnv.GIT_CONFIG_NOSYSTEM ?? "",
-      hostEnv.GIT_CONFIG_PARAMETERS ?? "",
-      hostEnv.GIT_CONFIG_COUNT ?? "",
-      hostEnv.HOME ?? "",
-      hostEnv.XDG_CONFIG_HOME ?? "",
-    ].join("\0");
+  const gitConfigEnvFingerprint = (hostEnv: NodeJS.ProcessEnv) => {
+    const gitConfigVars = Object.keys(hostEnv)
+      .filter((key) => /^GIT_CONFIG(?:$|_)/i.test(key) && hostEnv[key] !== undefined)
+      .toSorted()
+      .map((key) => `${key}=${hostEnv[key]}`);
+    return [hostEnv.HOME ?? "", hostEnv.XDG_CONFIG_HOME ?? "", ...gitConfigVars].join("\0");
+  };
   const defaultGlobalGitConfigFiles = (hostEnv: NodeJS.ProcessEnv): Array<string> => {
     const files: Array<string> = [];
     if (hostEnv.GIT_CONFIG_GLOBAL) {
@@ -3556,23 +3552,44 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         }
         const fetchCwd =
           path.basename(gitCommonDir) === ".git" ? path.dirname(gitCommonDir) : gitCommonDir;
-        const exists = yield* executeGit(
+        const remoteResult = yield* executeGit(
           "GitVcsDriver.statusDetails.primaryRemoteExists",
           fetchCwd,
           ["--git-dir", gitCommonDir, "remote"],
           { allowNonZeroExit: true },
-        ).pipe(Effect.map((result) => result.exitCode === 0 && result.stdout.length > 0));
-        if (exists) {
+        );
+        const exists = remoteResult.exitCode === 0 && remoteResult.stdout.length > 0;
+        if (exists || remoteResult.exitCode !== 0) {
           primaryRemoteAbsentCache.delete(gitCommonDir);
         } else if (isLiveClock) {
           const watchedFiles = Array.from(
             new Set([
               path.join(gitCommonDir, "config"),
+              path.join(gitCommonDir, "config.worktree"),
               path.join(gitCommonDir, "remotes"),
               path.join(gitCommonDir, "branches"),
               ...defaultGlobalGitConfigFiles(hostEnv),
             ]),
           );
+          // Skip negative caching if any watched config declares include/includeIf directives or
+          // worktreeConfig extensions that can introduce remotes from external files.
+          const hasDynamicConfig = yield* Effect.forEach(
+            watchedFiles.filter(
+              (filePath) => !filePath.endsWith("/remotes") && !filePath.endsWith("/branches"),
+            ),
+            (filePath) =>
+              Effect.promise(() =>
+                NodeFS.promises
+                  .readFile(filePath, "utf8")
+                  .then((text) => /\[\s*(?:include|includeif)\b|worktreeconfig\s*=/i.test(text))
+                  .catch(() => false),
+              ),
+            { concurrency: "unbounded" },
+          ).pipe(Effect.map((flags) => flags.some(Boolean)));
+          if (hasDynamicConfig) {
+            primaryRemoteAbsentCache.delete(gitCommonDir);
+            return exists;
+          }
           const tracked = yield* Effect.forEach(
             watchedFiles,
             (filePath) =>
@@ -4490,10 +4507,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       { allowNonZeroExit: true },
     );
     if (effectiveConfig.exitCode !== 0 || effectiveConfig.stdoutTruncated) return null;
+    const resolvedGitDir =
+      gitDir ??
+      (yield* resolveCheckoutRepositoryPaths(cwd).pipe(
+        Effect.map((repo) => repo?.gitDir ?? null),
+        Effect.orElseSucceed(() => null),
+      ));
     const originFiles = new Set<string>([
       path.join(gitCommonDir, "config"),
       path.join(gitCommonDir, "config.worktree"),
-      ...(gitDir ? [path.join(gitDir, "config.worktree")] : []),
+      ...(resolvedGitDir ? [path.join(resolvedGitDir, "config.worktree")] : []),
       ...defaultGlobalGitConfigFiles(hostEnv),
     ]);
     const normalizedLines: Array<string> = [];
@@ -4503,10 +4526,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const origin = parts[i]!;
       const entry = parts[i + 1]!;
       normalizedLines.push(entry);
+      const nl = entry.indexOf("\n");
+      const entryKey = (nl === -1 ? entry : entry.slice(0, nl)).toLowerCase();
+      if (entryKey.startsWith("includeif.")) {
+        // Conditional includes (e.g. includeIf.onbranch) depend on live HEAD/branch state.
+        cacheable = false;
+      }
       if (origin.startsWith("file:")) {
         originFiles.add(origin.slice(5));
       } else if (origin === "command line:") {
-        // Deterministic from executeGit args and GIT_CONFIG_PARAMETERS/COUNT in envFingerprint.
+        // Deterministic from executeGit args and GIT_CONFIG_PARAMETERS/COUNT/KEY/VALUE in envFingerprint.
       } else if (origin.length > 0) {
         cacheable = false;
       }
