@@ -21,6 +21,7 @@ import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -182,26 +183,84 @@ export function createLocalKeepAliveEnvironmentIdsAtom(
   }).pipe(Atom.withLabel("web-local-keep-alive-environment-ids"));
 }
 
+export const MAX_LOCAL_KEEP_ALIVE_THREADS = 8;
+
+type KeepAliveShellCandidate = Pick<OrchestrationV2ThreadShell, "id" | "status"> & {
+  readonly lineage?: Pick<OrchestrationV2ThreadShell["lineage"], "relationshipToParent">;
+  readonly updatedAt?: OrchestrationV2ThreadShell["updatedAt"];
+};
+
+function selectKeepAliveRunningThreadIds(
+  threads: ReadonlyArray<KeepAliveShellCandidate>,
+  maxKept: number,
+): { readonly selected: ReadonlyArray<ThreadId>; readonly allRunning: ReadonlySet<ThreadId> } {
+  const candidates: Array<KeepAliveShellCandidate> = [];
+  const allRunning = new Set<ThreadId>();
+  for (const thread of threads) {
+    if (!isRunning(thread.status)) continue;
+    // Subagents update the parent thread and sidebar status via shell deltas without needing
+    // their own background detail WebSocket subscription.
+    if (thread.lineage?.relationshipToParent === "subagent") continue;
+    candidates.push(thread);
+    allRunning.add(thread.id);
+  }
+  const selected =
+    candidates.length <= maxKept
+      ? candidates.map((thread) => thread.id)
+      : candidates
+          .map((thread, index) => ({
+            id: thread.id,
+            updatedAtMs:
+              thread.updatedAt === undefined ? -1 : DateTime.toEpochMillis(thread.updatedAt),
+            index,
+          }))
+          .toSorted(
+            (left, right) => right.updatedAtMs - left.updatedAtMs || left.index - right.index,
+          )
+          .slice(0, maxKept)
+          .map((entry) => entry.id);
+  return { selected, allRunning };
+}
+
+function setsEqual<T>(left: ReadonlySet<T>, right: ReadonlySet<T>): boolean {
+  if (left.size !== right.size) return false;
+  for (const value of left) {
+    if (!right.has(value)) return false;
+  }
+  return true;
+}
+
 /** Keeps stopped threads mounted until their independent detail stream is live and also reports stopped. */
 export function createRunningThreadKeepAliveAtom<E>(input: {
   readonly environmentIdsAtom: Atom.Atom<ReadonlyArray<EnvironmentId>>;
   readonly threadsAtom: (
     environmentId: EnvironmentId,
-  ) => Atom.Atom<ReadonlyArray<Pick<OrchestrationV2ThreadShell, "id" | "status">>>;
+  ) => Atom.Atom<ReadonlyArray<KeepAliveShellCandidate>>;
   readonly stateAtom: (
     environmentId: EnvironmentId,
     threadId: ThreadId,
   ) => Atom.Atom<AsyncResult.AsyncResult<EnvironmentThreadState, E>>;
+  readonly maxThreadsPerEnvironment?: number;
 }) {
+  const maxThreads = input.maxThreadsPerEnvironment ?? MAX_LOCAL_KEEP_ALIVE_THREADS;
   const runningThreadIdsAtom = Atom.family((environmentId: EnvironmentId) => {
-    let previous: ReadonlyArray<ThreadId> = [];
+    let previous: {
+      readonly selected: ReadonlyArray<ThreadId>;
+      readonly allRunning: ReadonlySet<ThreadId>;
+    } = { selected: [], allRunning: new Set() };
     return Atom.make((get) => {
-      const running = get(input.threadsAtom(environmentId)).flatMap((thread) =>
-        isRunning(thread.status) ? [thread.id] : [],
+      const next = selectKeepAliveRunningThreadIds(
+        get(input.threadsAtom(environmentId)),
+        maxThreads,
       );
-      if (arrayElementsEqual(previous, running)) return previous;
-      previous = running;
-      return running;
+      if (
+        arrayElementsEqual(previous.selected, next.selected) &&
+        setsEqual(previous.allRunning, next.allRunning)
+      ) {
+        return previous;
+      }
+      previous = next;
+      return next;
     }).pipe(Atom.withLabel(`web-running-thread-ids:${environmentId}`));
   });
 
@@ -209,9 +268,12 @@ export function createRunningThreadKeepAliveAtom<E>(input: {
     const previous = Option.getOrUndefined(get.self<KeptThreads>());
     const kept = new Map<EnvironmentId, ReadonlySet<ThreadId>>();
     for (const environmentId of get(input.environmentIdsAtom)) {
-      const threadIds = new Set(get(runningThreadIdsAtom(environmentId)));
+      const { selected, allRunning } = get(runningThreadIdsAtom(environmentId));
+      const threadIds = new Set(selected);
       for (const threadId of previous?.get(environmentId) ?? []) {
         if (threadIds.has(threadId)) continue;
+        // Release running threads evicted by the cap immediately; only drain genuinely stopped ones.
+        if (allRunning.has(threadId)) continue;
         const stateAtom = input.stateAtom(environmentId, threadId);
         // A get dependency would hold stopped streams open until another change rebuilds this atom.
         if (isDetailDone(get.once(stateAtom))) continue;

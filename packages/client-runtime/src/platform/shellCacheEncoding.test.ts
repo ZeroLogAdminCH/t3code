@@ -177,6 +177,22 @@ describe("cooperative shell cache encoding", () => {
       expect(parsed.snapshot.archivedThreads).toHaveLength(2);
     }),
   );
+
+  it.effect("surfaces JSON serialization failures as typed SchemaError instead of defects", () =>
+    Effect.gen(function* () {
+      const spy = vi.spyOn(JSON, "stringify").mockImplementationOnce(() => {
+        throw new RangeError("Invalid string length");
+      });
+      try {
+        const exit = yield* Effect.exit(encodeStoredShellSnapshot(stored));
+        expect(Exit.isFailure(exit)).toBe(true);
+        expect(Exit.hasFails(exit)).toBe(true);
+        expect(Exit.hasDies(exit)).toBe(false);
+      } finally {
+        spy.mockRestore();
+      }
+    }),
+  );
 });
 
 describe("stored shell cache decoding", () => {

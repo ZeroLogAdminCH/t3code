@@ -14,7 +14,7 @@ import {
   shareBranchPullRequestLinks,
 } from "../threadPullRequests.ts";
 import { type AtomCommand, provideAtomRuntime } from "./runtime.ts";
-import { getShellArrayReplacementIndex, replaceShellArrayAt } from "./shellReducer.ts";
+import { getShellArrayReplacementIndices, replaceShellArrayAtMany } from "./shellReducer.ts";
 import {
   applyPendingThreadUpdates,
   type PendingThreadUpdate,
@@ -55,21 +55,24 @@ const sameLinkInputs = (left: Thread, right: Thread) =>
  * so only that slot of the previous result changes, and the replacement stays visible downstream.
  */
 function replacedRow(previous: Filtered, source: Threads): Threads | undefined {
-  const index = getShellArrayReplacementIndex(previous.source, source);
-  if (index === undefined) return undefined;
-  const before = previous.source[index];
-  const thread = source[index];
-  if (before === undefined || thread === undefined || !sameLinkInputs(before, thread)) {
-    return undefined;
+  const indices = getShellArrayReplacementIndices(previous.source, source);
+  if (indices === undefined) return undefined;
+  for (const index of indices) {
+    const before = previous.source[index];
+    const thread = source[index];
+    if (before === undefined || thread === undefined || !sameLinkInputs(before, thread)) {
+      return undefined;
+    }
   }
   shareBranchPullRequestLinks(previous.source, source);
   if (previous.threads === previous.source) return source;
-  const suppressed = previous.threads[index] !== before;
-  const threads = replaceShellArrayAt(
-    previous.threads,
-    index,
-    suppressed ? released(thread) : thread,
-  );
+  const replacements: Array<readonly [number, Thread]> = indices.map((index) => {
+    const before = previous.source[index]!;
+    const thread = source[index]!;
+    const suppressed = previous.threads[index] !== before;
+    return [index, suppressed ? released(thread) : thread] as const;
+  });
+  const threads = replaceShellArrayAtMany(previous.threads, replacements);
   shareBranchPullRequestLinks(source, threads);
   return threads;
 }

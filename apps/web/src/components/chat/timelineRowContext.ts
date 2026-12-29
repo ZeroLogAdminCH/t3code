@@ -130,6 +130,10 @@ export interface TimelineRowActivityState {
   latestRunId: RunId | null;
   backgroundWorktreeSetup: WorktreeSetupSnapshot | null;
   liveAnswerPreview: string | null;
+  liveAnswerPreviewTarget: {
+    readonly kind: "assistant" | "reasoning";
+    readonly itemId: string;
+  } | null;
 }
 
 export const TimelineRowCtx = createContext<TimelineRowSharedState>(null!);

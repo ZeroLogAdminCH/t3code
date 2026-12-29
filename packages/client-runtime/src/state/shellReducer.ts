@@ -47,10 +47,14 @@ export function reuseUnchangedThreadShells(
   return { ...next, threads: sameRows ? previous.threads : threads };
 }
 
-// Records an in-place single-element replacement on shell arrays so derived atoms can fast-path in O(1).
+// Records in-place element replacements on shell arrays so derived atoms can fast-path in O(k).
 const shellArrayReplacements = new WeakMap<
   ReadonlyArray<unknown>,
   WeakMap<ReadonlyArray<unknown>, number>
+>();
+const shellArrayMultiReplacements = new WeakMap<
+  ReadonlyArray<unknown>,
+  WeakMap<ReadonlyArray<unknown>, ReadonlyArray<number>>
 >();
 
 export function getShellArrayReplacementIndex<T>(
@@ -58,6 +62,16 @@ export function getShellArrayReplacementIndex<T>(
   next: ReadonlyArray<T>,
 ): number | undefined {
   return shellArrayReplacements.get(previous)?.get(next);
+}
+
+/** Returns all replaced indices when `next` differs from `previous` solely by in-place replacements. */
+export function getShellArrayReplacementIndices<T>(
+  previous: ReadonlyArray<T>,
+  next: ReadonlyArray<T>,
+): ReadonlyArray<number> | undefined {
+  const single = shellArrayReplacements.get(previous)?.get(next);
+  if (single !== undefined) return [single];
+  return shellArrayMultiReplacements.get(previous)?.get(next);
 }
 
 function findIndexById<T extends { readonly id: unknown }>(
@@ -71,11 +85,7 @@ function findIndexById<T extends { readonly id: unknown }>(
 }
 
 /** Copies `items` with `item` at `index` and records the replacement for derived atoms. */
-export function replaceShellArrayAt<T>(
-  items: ReadonlyArray<T>,
-  index: number,
-  item: T,
-): ReadonlyArray<T> {
+function replaceShellArrayAt<T>(items: ReadonlyArray<T>, index: number, item: T): ReadonlyArray<T> {
   const next = items.slice();
   next[index] = item;
   let transitions = shellArrayReplacements.get(items);
@@ -84,6 +94,31 @@ export function replaceShellArrayAt<T>(
     shellArrayReplacements.set(items, transitions);
   }
   transitions.set(next, index);
+  return next;
+}
+
+/** Copies `items` applying multiple in-place replacements and records their indices for derived atoms. */
+export function replaceShellArrayAtMany<T>(
+  items: ReadonlyArray<T>,
+  replacements: ReadonlyArray<readonly [number, T]>,
+): ReadonlyArray<T> {
+  if (replacements.length === 0) return items;
+  if (replacements.length === 1) {
+    const [index, item] = replacements[0]!;
+    return replaceShellArrayAt(items, index, item);
+  }
+  const next = items.slice();
+  const indices: Array<number> = [];
+  for (const [index, item] of replacements) {
+    next[index] = item;
+    indices.push(index);
+  }
+  let transitions = shellArrayMultiReplacements.get(items);
+  if (transitions === undefined) {
+    transitions = new WeakMap();
+    shellArrayMultiReplacements.set(items, transitions);
+  }
+  transitions.set(next, indices);
   return next;
 }
 
@@ -293,24 +328,50 @@ export function applyShellStreamEvent(
 /** Index a collection lazily and materialize it only if a delta changes its rows. */
 function batchRows<T extends { readonly id: unknown }>(rows: ReadonlyArray<T>) {
   let byId: Map<T["id"], T> | undefined;
+  let indexById: Map<T["id"], number> | undefined;
+  let replacedByIndex: Map<number, T> | undefined;
+  let onlyInPlaceUpdates = true;
   let changed = false;
   const index = () => {
     if (byId === undefined) {
       byId = new Map();
-      for (const row of rows) byId.set(row.id, row);
+      indexById = new Map();
+      for (let i = 0; i < rows.length; i += 1) {
+        const row = rows[i]!;
+        const id = row.id;
+        byId.set(id, row);
+        indexById.set(id, i);
+      }
     }
     return byId;
   };
   return {
     get: (id: T["id"]) => index().get(id),
     set: (row: T) => {
-      index().set(row.id, row);
+      const map = index();
+      const id = row.id;
+      const existingIndex = indexById!.get(id);
+      if (existingIndex === undefined) {
+        onlyInPlaceUpdates = false;
+      } else if (onlyInPlaceUpdates) {
+        (replacedByIndex ??= new Map()).set(existingIndex, row);
+      }
+      map.set(id, row);
       changed = true;
     },
     remove: (id: T["id"]) => {
-      if (index().delete(id)) changed = true;
+      if (index().delete(id)) {
+        onlyInPlaceUpdates = false;
+        changed = true;
+      }
     },
-    finish: () => (changed ? Array.from(index().values()) : rows),
+    finish: () => {
+      if (!changed) return rows;
+      if (onlyInPlaceUpdates && replacedByIndex !== undefined && replacedByIndex.size > 0) {
+        return replaceShellArrayAtMany(rows, Array.from(replacedByIndex.entries()));
+      }
+      return Array.from(index().values());
+    },
   };
 }
 

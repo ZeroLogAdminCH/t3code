@@ -65,6 +65,7 @@ import { useAtomValue } from "@effect/atom-react";
 import * as Atom from "effect/reactivity/Atom";
 import { environmentPresentations } from "../../state/presentation";
 import { useLinkedEnvironments } from "../../state/peerLinks";
+import { useReasoningText } from "../../state/entities";
 import { useTurnItemDetail } from "../../state/queries";
 import { workEntryDisplayLabel, workEntryReadOutput } from "./MessagesTimeline.logic";
 import { cn } from "~/lib/utils";
@@ -290,7 +291,14 @@ function ReasoningTraceEntry({
   );
   const fetchedItem = detail.data?.item;
   const fetchedReasoning = fetchedItem?.type === "reasoning" ? fetchedItem : null;
-  const text = fetchedReasoning !== null ? fetchedReasoning.text : (entry.detail ?? "");
+  const itemStreaming =
+    projected?.item.type === "reasoning" ? projected.item.streaming : isStreaming;
+  const liveReasoningText = useReasoningText(
+    itemStreaming ? ctx.threadRef : null,
+    itemStreaming ? projected?.item.id : undefined,
+  );
+  const text =
+    fetchedReasoning !== null ? fetchedReasoning.text : (liveReasoningText ?? entry.detail ?? "");
   const pending = fetches && fetchedReasoning === null && detail.isPending;
   const unavailable = fetches && fetchedReasoning === null && detail.data?.item === null;
   const error = fetches && fetchedReasoning === null && !unavailable ? detail.error : null;
@@ -303,7 +311,7 @@ function ReasoningTraceEntry({
           cwd={ctx.markdownCwd}
           threadRef={ctx.threadRef ?? undefined}
           skills={ctx.skills}
-          isStreaming={isStreaming}
+          isStreaming={isStreaming || itemStreaming}
           streamingId={entry.id}
           headingLevelOffset={MESSAGE_HEADING_LEVEL}
           onUseArtifactTemplate={ctx.onUseArtifactTemplate}
@@ -449,6 +457,17 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     syncLayout();
   };
   const isReasoning = workEntry.itemType === "reasoning";
+  const projectedReasoning =
+    workEntry.projectedItem?.item.type === "reasoning" ? workEntry.projectedItem.item : undefined;
+  const isStreamingReasoning =
+    projectedReasoning !== undefined
+      ? projectedReasoning.streaming
+      : isReasoning && workEntry.toolLifecycleStatus === "inProgress";
+  const liveReasoningText = useReasoningText(
+    isStreamingReasoning ? ctx.threadRef : null,
+    isStreamingReasoning ? projectedReasoning?.id : undefined,
+  );
+  const reasoningDetail = liveReasoningText ?? workEntry.detail;
   const questionHeading = workEntry.questionAnswer
     ? getQuestionTextPreview(workEntry.questionAnswer)
     : "";
@@ -459,7 +478,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         : gt`Thought`
       : questionHeading || (displayLabel ?? workEntryDisplayLabel(workEntry, workspaceRoot, m));
   const thoughtPreview =
-    isReasoning && !expanded ? sliceThoughtPreviewSource(workEntry.detail ?? previewText) : null;
+    isReasoning && !expanded ? sliceThoughtPreviewSource(reasoningDetail ?? previewText) : null;
   const item = workEntry.projectedItem?.item;
   const labelOnly = item !== undefined && inspectorRepeatsLabel(item, previewText);
   // An opened edit row wraps a cut-off file name, since its panel no longer repeats the path.
@@ -685,7 +704,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         ? canExpand
         : isReasoning
           ? Boolean(
-              workEntry.detail?.trim() || (item.type === "reasoning" && item.textOmitted === true),
+              reasoningDetail?.trim() || (item.type === "reasoning" && item.textOmitted === true),
             )
           : Boolean(viewedImage || workEntry.questionAnswer || inspectorHasDetail(item));
   const iconWrapperClass = cn(
