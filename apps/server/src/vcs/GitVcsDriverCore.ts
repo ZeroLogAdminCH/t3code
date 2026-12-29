@@ -3533,8 +3533,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const nowMs = yield* Clock.currentTimeMillis;
         const isLiveClock = nowMs >= 1_000_000_000_000;
         const hostEnv = yield* HostProcess.Environment;
+        const vcsStatCachesEnabled = hostEnv.T3CODE_VCS_STAT_CACHES !== "0";
         const envFingerprint = gitConfigEnvFingerprint(hostEnv);
-        const cachedAbsent = primaryRemoteAbsentCache.get(gitCommonDir);
+        const cachedAbsent = vcsStatCachesEnabled
+          ? primaryRemoteAbsentCache.get(gitCommonDir)
+          : undefined;
         if (cachedAbsent !== undefined && cachedAbsent.envFingerprint === envFingerprint) {
           const checks = yield* Effect.forEach(
             cachedAbsent.files,
@@ -3559,7 +3562,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           { allowNonZeroExit: true },
         );
         const exists = remoteResult.exitCode === 0 && remoteResult.stdout.length > 0;
-        if (exists || remoteResult.exitCode !== 0) {
+        if (exists || remoteResult.exitCode !== 0 || !vcsStatCachesEnabled) {
           primaryRemoteAbsentCache.delete(gitCommonDir);
         } else if (isLiveClock) {
           const watchedFiles = Array.from(
@@ -4483,9 +4486,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const nowMs = yield* Clock.currentTimeMillis;
     const isLiveClock = nowMs >= 1_000_000_000_000;
     const hostEnv = yield* HostProcess.Environment;
+    const vcsStatCachesEnabled = hostEnv.T3CODE_VCS_STAT_CACHES !== "0";
     const envFingerprint = gitConfigEnvFingerprint(hostEnv);
     const configCacheKey = `${gitCommonDir}\0${cwd}`;
-    const cachedConfig = baseBranchConfigCache.get(configCacheKey);
+    const cachedConfig = vcsStatCachesEnabled
+      ? baseBranchConfigCache.get(configCacheKey)
+      : undefined;
     if (cachedConfig !== undefined && cachedConfig.envFingerprint === envFingerprint) {
       const checks = yield* Effect.forEach(
         cachedConfig.files,
@@ -4541,7 +4547,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }
     }
     const configStdout = normalizedLines.join("\0");
-    if (cacheable && isLiveClock) {
+    if (cacheable && isLiveClock && vcsStatCachesEnabled) {
       const trackedFiles = yield* Effect.forEach(
         Array.from(originFiles),
         (filePath) =>
@@ -4572,11 +4578,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const nowMs = yield* Clock.currentTimeMillis;
     const isLiveClock = nowMs >= 1_000_000_000_000;
     const hostEnv = yield* HostProcess.Environment;
+    const vcsStatCachesEnabled = hostEnv.T3CODE_VCS_STAT_CACHES !== "0";
     const envFingerprint = gitConfigEnvFingerprint(hostEnv);
     // Scope the short stamp grace per checkout and config environment so linked worktrees with
     // distinct config.worktree overrides never share an unverified shortcut.
     const stampCacheKey = `${gitCommonDir}\0${cwd}`;
-    const cachedStampEarly = baseBranchStampCache.get(stampCacheKey);
+    const cachedStampEarly = vcsStatCachesEnabled
+      ? baseBranchStampCache.get(stampCacheKey)
+      : undefined;
     if (
       hostPlatform !== "win32" &&
       isLiveClock &&
@@ -4598,7 +4607,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       { concurrency: "unbounded" },
     );
 
-    const cachedStamp = baseBranchStampCache.get(stampCacheKey);
+    const cachedStamp = vcsStatCachesEnabled ? baseBranchStampCache.get(stampCacheKey) : undefined;
     if (
       hostPlatform !== "win32" &&
       cachedStamp !== undefined &&
@@ -4629,7 +4638,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       }
     }
 
-    let packed = packedRefNames.get(gitCommonDir);
+    let packed = vcsStatCachesEnabled ? packedRefNames.get(gitCommonDir) : undefined;
     if (packed?.token !== packedToken) {
       const contents =
         packedToken === "-"
@@ -4646,7 +4655,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         hash: yield* sha256Hex(names.join("\0")),
         names: new Set(names),
       };
-      packedRefNames.set(gitCommonDir, packed);
+      if (vcsStatCachesEnabled) {
+        packedRefNames.set(gitCommonDir, packed);
+      }
     }
     const remotesDirectory = path.join(gitCommonDir, "refs", "remotes");
     const directories = [path.join(gitCommonDir, "refs", "heads"), remotesDirectory];
@@ -4665,7 +4676,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         dirTokens.push({ dir: directory, token: dirInfo.token, stable: dirInfo.stable });
       }
       const cachedDir =
-        hostPlatform !== "win32" && dirInfo.stable ? looseRefDirCache.get(directory) : undefined;
+        vcsStatCachesEnabled && hostPlatform !== "win32" && dirInfo.stable
+          ? looseRefDirCache.get(directory)
+          : undefined;
       if (cachedDir !== undefined && cachedDir.token === dirInfo.token) {
         for (const sub of cachedDir.subdirs) directories.push(sub);
         for (const name of cachedDir.entries) {
@@ -4696,7 +4709,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           dirRemoteHeads.push(entryPath);
         }
       }
-      if (hostPlatform !== "win32" && dirInfo.stable && dirInfo.token !== "-") {
+      if (
+        vcsStatCachesEnabled &&
+        hostPlatform !== "win32" &&
+        dirInfo.stable &&
+        dirInfo.token !== "-"
+      ) {
         looseRefDirCache.set(directory, {
           token: dirInfo.token,
           subdirs,
@@ -4727,6 +4745,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       [configStdout, packed.hash, reftableToken, ...looseNames, ...remoteHeadTargets].join("\0"),
     );
     if (
+      vcsStatCachesEnabled &&
       hostPlatform !== "win32" &&
       dirTokens.every((d) => d.stable) &&
       remoteHeadInfo.every(([info]) => info.stable)
